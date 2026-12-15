@@ -47,7 +47,7 @@ pub fn create(c: &db::Db, name: &str, password_hash: &str, role: i64) -> ApiResu
         "Username": name,
         "Password": password_hash,
         "Role": role,
-        "TokenIssueAt": 0,
+        "TokenGen": 0,
         "ThemeSettings": { "color": "" },
         "UseCache": false,
         "RdockrAuthorizations": null,
@@ -141,7 +141,7 @@ async fn create_handler(
     check_role(p.role)?;
     auth::check_password_rules(&s.db.lock().unwrap(), &p.password)
         .map_err(|_| weak_password("Password does not meet the requirements"))?;
-    let hash = auth::hash_password(&p.password)?;
+    let hash = auth::hash_password(&p.password).await?;
     create(&s.db.lock().unwrap(), &p.username, &hash, p.role)
         .map(public)
         .map(Json)
@@ -211,8 +211,7 @@ async fn update(
         // Admins reset other users' passwords; everyone else proves the current one.
         if !(c.is_admin() && c.id != id) {
             let current = p.password.as_deref().unwrap_or("");
-            if !bcrypt::verify(current, stored["Password"].as_str().unwrap_or("")).unwrap_or(false)
-            {
+            if !auth::verify_password(current, stored["Password"].as_str().unwrap_or("")).await {
                 return Err(wrong_password(
                     "Current password doesn't match. Password left unchanged",
                 ));
@@ -220,7 +219,7 @@ async fn update(
         }
         auth::check_password_rules(&s.db.lock().unwrap(), np)
             .map_err(|_| weak_password("Password does not meet the requirements"))?;
-        new_hash = Some(auth::hash_password(np)?);
+        new_hash = Some(auth::hash_password(np).await?);
     } else if p.password.as_deref().is_some_and(|p| !p.is_empty()) {
         return Err(err(
             StatusCode::BAD_REQUEST,
@@ -260,6 +259,7 @@ async fn update(
     }
     if let Some(h) = new_hash {
         u["Password"] = h.into();
+        u["TokenGen"] = (u["TokenGen"].as_u64().unwrap_or(0) + 1).into();
     }
     if let Some(color) = p.theme.as_ref().and_then(|t| t.get("color")) {
         u["ThemeSettings"]["color"] = color.clone();
@@ -315,15 +315,16 @@ async fn passwd(
         return Err(update_denied());
     }
     let u = db::get(&s.db.lock().unwrap(), BUCKET, id)?.ok_or_else(user_not_found)?;
-    if !bcrypt::verify(&p.password, u["Password"].as_str().unwrap_or("")).unwrap_or(false) {
+    if !auth::verify_password(&p.password, u["Password"].as_str().unwrap_or("")).await {
         return Err(wrong_password("Current password doesn't match"));
     }
     auth::check_password_rules(&s.db.lock().unwrap(), &p.new_password)
         .map_err(|_| weak_password("Password does not meet the minimum strength requirements"))?;
-    let hash = auth::hash_password(&p.new_password)?;
+    let hash = auth::hash_password(&p.new_password).await?;
     let conn = s.db.lock().unwrap();
     let mut u = db::get(&conn, BUCKET, id)?.ok_or_else(user_not_found)?;
     u["Password"] = hash.into();
+    u["TokenGen"] = (u["TokenGen"].as_u64().unwrap_or(0) + 1).into();
     db::put(&conn, BUCKET, id, &u)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -368,11 +369,11 @@ mod tests {
         let eve = create_user(&app, &admin, "eve", 2).await;
         for (body, want) in [
             (
-                json!({"Username":"bob","Password":PW,"Role":2}),
+                json!({"Username":"bob","Password":test_pw(),"Role":2}),
                 StatusCode::CONFLICT,
             ),
             (
-                json!({"Username":"BOB","Password":PW,"Role":2}),
+                json!({"Username":"BOB","Password":test_pw(),"Role":2}),
                 StatusCode::CONFLICT,
             ),
             (
@@ -380,11 +381,11 @@ mod tests {
                 StatusCode::BAD_REQUEST,
             ),
             (
-                json!({"Username":"x","Password":PW,"Role":3}),
+                json!({"Username":"x","Password":test_pw(),"Role":3}),
                 StatusCode::BAD_REQUEST,
             ),
             (
-                json!({"Username":"a b","Password":PW,"Role":2}),
+                json!({"Username":"a b","Password":test_pw(),"Role":2}),
                 StatusCode::BAD_REQUEST,
             ),
         ] {
@@ -400,7 +401,7 @@ mod tests {
         assert_eq!(all[1], json!({"Id": bob, "Username": "bob", "Role": 2}));
         assert!(!all.to_string().contains("Password"));
 
-        let bt = login_as(&app, "bob", PW).await;
+        let bt = login_as(&app, "bob", test_pw()).await;
         let (_, seen) = call(&app, "GET", "/api/users", Some(&bt), json!({})).await;
         assert_eq!(
             seen.as_array().unwrap().len(),
@@ -413,7 +414,7 @@ mod tests {
             (
                 "POST",
                 "/api/users".to_string(),
-                json!({"Username":"x","Password":PW,"Role":1}),
+                json!({"Username":"x","Password":test_pw(),"Role":1}),
             ),
             ("PUT", u(bob), json!({"Role":1})),
             ("PUT", u(eve), json!({"Role":2})),
@@ -424,7 +425,7 @@ mod tests {
             (
                 "PUT",
                 format!("{}/passwd", u(eve)),
-                json!({"Password":PW,"NewPassword":PW}),
+                json!({"Password":test_pw(),"NewPassword":test_pw()}),
             ),
             ("PUT", u(bob), json!({"NewPassword":"anotherlongpassword"})),
         ] {
@@ -454,7 +455,7 @@ mod tests {
                 "PUT",
                 &format!("{}/passwd", u(bob)),
                 Some(&bt),
-                pw(PW, "short")
+                pw(test_pw(), "short")
             )
             .await
             .0,
@@ -466,7 +467,7 @@ mod tests {
                 "PUT",
                 &format!("{}/passwd", u(bob)),
                 Some(&bt),
-                pw(PW, "anotherlongpassword")
+                pw(test_pw(), "anotherlongpassword")
             )
             .await
             .0,

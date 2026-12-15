@@ -5,7 +5,7 @@ mod docker;
 mod kube;
 mod tunnel;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
@@ -15,8 +15,8 @@ pub struct AppState {
     pub instance_id: Arc<String>,
     /// Required by `POST /api/users/admin/init` until an admin exists (printed at startup).
     pub setup_token: Option<Arc<String>>,
-    /// Token ids revoked at logout. shortcut: in memory, so a restart forgets them; tokens still expire.
-    pub revoked: Arc<Mutex<HashSet<String>>>,
+    /// Token ids revoked at logout, with their expiry. shortcut: in memory, so a restart forgets them; tokens still expire.
+    pub revoked: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 fn random_hex() -> String {

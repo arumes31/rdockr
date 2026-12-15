@@ -92,7 +92,7 @@ impl Ctx<'_> {
             .header(header::CONTENT_TYPE, "application/json")
             .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
             .ok()?;
-        let res = super::docker::send(self.endpoint, path, req).await;
+        let res = super::docker::send(self.s, self.endpoint, path, req).await;
         if !res.status().is_success() {
             return None;
         }
@@ -222,11 +222,11 @@ pub async fn forward(
             Rule::Resource(kind, r) if req.method() == Method::DELETE => {
                 delete(&ctx, kind, r, &target, req).await
             }
-            _ => Ok(super::docker::send(endpoint, &target, req).await),
+            _ => Ok(super::docker::send(s, endpoint, &target, req).await),
         };
     }
     match rule {
-        Rule::Pass => Ok(super::docker::send(endpoint, &target, req).await),
+        Rule::Pass => Ok(super::docker::send(s, endpoint, &target, req).await),
         Rule::Deny => Err(denied()),
         Rule::List(kind) => list(&ctx, kind, &target, req).await,
         Rule::Create(kind) => create(&ctx, endpoint, kind, &target, req).await,
@@ -245,9 +245,9 @@ pub async fn forward(
                 {
                     return Err(denied());
                 }
-                return Ok(super::docker::send(endpoint, &target, req).await);
+                return Ok(super::docker::send(s, endpoint, &target, req).await);
             }
-            Ok(super::docker::send(endpoint, &target, req).await)
+            Ok(super::docker::send(s, endpoint, &target, req).await)
         }
         Rule::Exec(id) => {
             let container = if plain_ref(id) {
@@ -259,14 +259,14 @@ pub async fn forward(
             };
             ctx.require(rc_type::CONTAINER, &container.ok_or_else(denied)?)
                 .await?;
-            Ok(super::docker::send(endpoint, &target, req).await)
+            Ok(super::docker::send(s, endpoint, &target, req).await)
         }
         Rule::NetworkConnect(id) => {
             ctx.require(rc_type::NETWORK, id).await?;
             let (req, body) = buffer_json(req).await?;
             ctx.require(rc_type::CONTAINER, body["Container"].as_str().unwrap_or(""))
                 .await?;
-            Ok(super::docker::send(endpoint, &target, req).await)
+            Ok(super::docker::send(s, endpoint, &target, req).await)
         }
     }
 }
@@ -315,7 +315,7 @@ fn decorate(item: &mut Value, rc: Option<&Value>) {
 }
 
 async fn list(ctx: &Ctx<'_>, kind: i64, target: &str, req: Request<Body>) -> ApiResult<Response> {
-    let res = super::docker::send(ctx.endpoint, target, req).await;
+    let res = super::docker::send(ctx.s, ctx.endpoint, target, req).await;
     if res.status() != StatusCode::OK {
         return Ok(res);
     }
@@ -370,7 +370,7 @@ async fn inspect(
     target: &str,
     req: Request<Body>,
 ) -> ApiResult<Response> {
-    let res = super::docker::send(ctx.endpoint, target, req).await;
+    let res = super::docker::send(ctx.s, ctx.endpoint, target, req).await;
     if res.status() != StatusCode::OK {
         return Ok(res);
     }
@@ -556,7 +556,7 @@ async fn create(
         }
         _ => {}
     }
-    let res = super::docker::send(ctx.endpoint, target, req).await;
+    let res = super::docker::send(ctx.s, ctx.endpoint, target, req).await;
     if !res.status().is_success() {
         return Ok(res);
     }
@@ -592,7 +592,7 @@ async fn delete(
     req: Request<Body>,
 ) -> ApiResult<Response> {
     let id = ctx.resolve(kind, r).await?;
-    let res = super::docker::send(ctx.endpoint, target, req).await;
+    let res = super::docker::send(ctx.s, ctx.endpoint, target, req).await;
     if res.status().is_success()
         && let Some((id, _)) = id
     {
@@ -707,8 +707,8 @@ mod tests {
         let bob = create_user(&app, &admin, "bob", 2).await;
         let eve = create_user(&app, &admin, "eve", 2).await;
         let (bt, et) = (
-            login_as(&app, "bob", PW).await,
-            login_as(&app, "eve", PW).await,
+            login_as(&app, "bob", test_pw()).await,
+            login_as(&app, "eve", test_pw()).await,
         );
         let d = |p: &str| format!("/api/endpoints/{eid}/docker/{p}");
         let ids = |v: &Value| -> Vec<String> {

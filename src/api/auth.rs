@@ -44,8 +44,21 @@ async fn admin_check(State(s): State<AppState>) -> ApiResult<StatusCode> {
     }
 }
 
-pub fn hash_password(p: &str) -> ApiResult<String> {
-    bcrypt::hash(p, bcrypt::DEFAULT_COST).map_err(internal)
+/// bcrypt is slow: run it off the async runtime.
+pub async fn hash_password(p: &str) -> ApiResult<String> {
+    let p = p.to_string();
+    tokio::task::spawn_blocking(move || bcrypt::hash(p, bcrypt::DEFAULT_COST))
+        .await
+        .map_err(internal)?
+        .map_err(internal)
+}
+
+/// `bcrypt::verify` off the async runtime; any error counts as a mismatch.
+pub async fn verify_password(p: &str, hash: &str) -> bool {
+    let (p, hash) = (p.to_string(), hash.to_string());
+    tokio::task::spawn_blocking(move || bcrypt::verify(p, &hash).unwrap_or(false))
+        .await
+        .unwrap_or(false)
 }
 
 /// Checks `p` against the configured `InternalAuthSettings.RequiredPasswordLength`.
@@ -87,7 +100,7 @@ async fn admin_init(
         return Err(bad_request("Invalid username"));
     }
     check_password_rules(&s.db.lock().unwrap(), &c.password)?;
-    let hash = hash_password(&c.password)?;
+    let hash = hash_password(&c.password).await?;
     let conn = s.db.lock().unwrap();
     // Checked under the same lock as the insert, so two racing inits cannot both win.
     if users::admin_exists(&conn)? {
@@ -101,7 +114,7 @@ async fn admin_init(
     Ok(Json(users::public(user)))
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -117,14 +130,24 @@ pub fn issue_token(s: &AppState, user: &Value) -> ApiResult<String> {
         exp: now + secs,
         iat: now,
         jti: uuid::Uuid::new_v4().to_string(),
+        token_gen: user["TokenGen"].as_u64().unwrap_or(0),
     };
     EncodingKey::from_secret(&s.secret)
         .and_then(|k| jsonwebtoken::encode(&Header::new(Algorithm::HS384), &claims, &k))
         .map_err(internal)
 }
 
-pub fn session_cookie(jwt: &str, secs: u64) -> String {
-    format!("{COOKIE}={jwt}; Path=/; HttpOnly; SameSite=Strict; Max-Age={secs}")
+/// `"; Secure"` when ForceSecureCookies is on, else empty.
+pub fn secure_flag(conn: &db::Db) -> ApiResult<&'static str> {
+    let secure = settings::load(conn)?["ForceSecureCookies"] == true;
+    Ok(if secure { "; Secure" } else { "" })
+}
+
+pub fn session_cookie(conn: &db::Db, jwt: &str, secs: u64) -> ApiResult<String> {
+    let flag = secure_flag(conn)?;
+    Ok(format!(
+        "{COOKIE}={jwt}; Path=/; HttpOnly; SameSite=Strict; Max-Age={secs}{flag}"
+    ))
 }
 
 async fn login(State(s): State<AppState>, Json(c): Json<Credentials>) -> ApiResult<Response> {
@@ -156,29 +179,39 @@ async fn login_inner(s: &AppState, c: &Credentials) -> ApiResult<Response> {
     let internal =
         super::extauth::auth_method(&settings) == 1 || user.as_ref().is_some_and(|u| u["Id"] == 1);
     let user = if internal {
-        let user = user.ok_or_else(bad)?;
-        let hash = user["Password"].as_str().unwrap_or_default();
-        if !bcrypt::verify(&c.password, hash).unwrap_or(false) {
-            return Err(bad());
+        // Unknown users still pay for a bcrypt check, so timing does not reveal usernames.
+        static DUMMY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            bcrypt::hash("rdockr-dummy", bcrypt::DEFAULT_COST).unwrap_or_default()
+        });
+        let hash = user.as_ref().map_or(DUMMY.as_str(), |u| {
+            u["Password"].as_str().unwrap_or_default()
+        });
+        let ok = verify_password(&c.password, hash).await;
+        match user {
+            Some(u) if ok => u,
+            _ => return Err(bad()),
         }
-        user
     } else {
         super::extauth::external_login(s, &settings, user, &c.username, &c.password).await?
     };
     let jwt = issue_token(s, &user)?;
-    let secs = settings::session_secs(&s.db.lock().unwrap())?;
-    Ok((
-        [(header::SET_COOKIE, session_cookie(&jwt, secs))],
-        Json(json!({ "jwt": jwt })),
-    )
-        .into_response())
+    let cookie = {
+        let conn = s.db.lock().unwrap();
+        session_cookie(&conn, &jwt, settings::session_secs(&conn)?)?
+    };
+    Ok(([(header::SET_COOKIE, cookie)], Json(json!({ "jwt": jwt }))).into_response())
 }
 
 async fn logout(State(s): State<AppState>, headers: HeaderMap) -> Response {
     // Revoke the token server-side too, so a copied token stops working at logout.
     if let Some(c) = decode(&s, &headers) {
         super::activity::record(&s, &c.username, "logout", "/api/auth/logout", 204);
-        s.revoked.lock().unwrap().insert(c.jti);
+        let mut r = s.revoked.lock().unwrap();
+        // Expired tokens fail validation anyway, so their ids can go once past the leeway.
+        let now = now_secs();
+        let leeway = Validation::new(Algorithm::HS384).leeway;
+        r.retain(|_, exp| exp.saturating_add(leeway) >= now);
+        r.insert(c.jti, c.exp);
     }
     let cookie = format!("{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
     ([(header::SET_COOKIE, cookie)], StatusCode::NO_CONTENT).into_response()
@@ -212,18 +245,24 @@ pub fn decode(s: &AppState, headers: &HeaderMap) -> Option<Claims> {
         .and_then(|k| jsonwebtoken::decode::<Claims>(&t, &k, &Validation::new(Algorithm::HS384)))
         .ok()?
         .claims;
-    (!s.revoked.lock().unwrap().contains(&c.jti)).then_some(c)
+    (!s.revoked.lock().unwrap().contains_key(&c.jti)).then_some(c)
+}
+
+/// `decode` plus the stored user: the role comes from the database, so a demotion or deletion
+/// applies at once, and tokens issued before the last password change are refused.
+pub fn current(s: &AppState, headers: &HeaderMap) -> Option<Claims> {
+    let mut c = decode(s, headers)?;
+    let u = db::get(&s.db.lock().unwrap(), users::BUCKET, c.id).ok()??;
+    if c.token_gen != u["TokenGen"].as_u64().unwrap_or(0) {
+        return None;
+    }
+    c.role = u["Role"].as_i64()?;
+    Some(c)
 }
 
 /// Middleware: puts the caller's `Claims` into request extensions, or answers 401.
-/// The role comes from the stored user, so a demotion or deletion applies at once.
 pub async fn require_auth(State(s): State<AppState>, mut req: Request, next: Next) -> Response {
-    let current = decode(&s, req.headers()).and_then(|mut c| {
-        let u = db::get(&s.db.lock().unwrap(), users::BUCKET, c.id).ok()??;
-        c.role = u["Role"].as_i64()?;
-        Some(c)
-    });
-    match current {
+    match current(&s, req.headers()) {
         Some(c) => {
             req.extensions_mut().insert(c);
             next.run(req).await
@@ -248,6 +287,45 @@ pub async fn require_auth(State(s): State<AppState>, mut req: Request, next: Nex
 mod tests {
     use super::*;
     use crate::api::testutil::*;
+
+    #[test]
+    fn secure_cookie_setting() {
+        let st = state(None);
+        let conn = st.db.lock().unwrap();
+        assert!(!session_cookie(&conn, "j", 1).unwrap().contains("Secure"));
+        db::put(
+            &conn,
+            settings::BUCKET,
+            1,
+            &json!({"ForceSecureCookies": true}),
+        )
+        .unwrap();
+        assert!(session_cookie(&conn, "j", 1).unwrap().ends_with("; Secure"));
+    }
+
+    #[tokio::test]
+    async fn password_change_revokes_old_tokens() {
+        let (app, admin) = app_with_admin().await;
+        let bob = create_user(&app, &admin, "bob", 2).await;
+        let old = login_as(&app, "bob", test_pw()).await;
+        let np = &format!("{}-new", test_pw());
+        let url = format!("/api/users/{bob}/passwd");
+        let body = json!({"Password": test_pw(), "NewPassword": np});
+        assert_eq!(
+            call(&app, "PUT", &url, Some(&old), body).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let me = |t: String| {
+            let app = app.clone();
+            async move {
+                call(&app, "GET", "/api/users/me", Some(&t), json!({}))
+                    .await
+                    .0
+            }
+        };
+        assert_eq!(me(old).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(me(login_as(&app, "bob", np).await).await, StatusCode::OK);
+    }
 
     #[tokio::test]
     async fn init_login_logout() {

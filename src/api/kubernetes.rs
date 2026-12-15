@@ -89,7 +89,7 @@ pub async fn cluster_of(s: &AppState, id: i64) -> ApiResult<kube::Target> {
         }
         Some(AGENT_KUBE) => Ok(kube::agent(url)),
         Some(super::edge::EDGE_KUBE) => {
-            let addr = crate::tunnel::addr(&e).await.map_err(|d| {
+            let addr = crate::tunnel::addr(s, &e).await.map_err(|d| {
                 err(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "failed to activate the chisel reverse tunnel. check if the tunnel port is open at the rdockr instance",
@@ -214,12 +214,14 @@ async fn proxy(
 
 /// A `dryRun` query parameter, or a DeleteOptions body with a non-empty `dryRun`.
 fn is_dry_run(query: Option<&str>, body: &[u8]) -> bool {
-    let in_query = query
-        .unwrap_or("")
-        .split('&')
-        .any(|kv| kv.split('=').next() == Some("dryRun"));
-    let in_body = serde_json::from_slice::<Value>(body)
-        .is_ok_and(|v| v["dryRun"].as_array().is_some_and(|a| !a.is_empty()));
+    // Parsed (percent-decoded) so `dryRun=%41ll` counts like `dryRun=All`.
+    let in_query = reqwest::Url::parse(&format!("http://x/?{}", query.unwrap_or("")))
+        .is_ok_and(|u| u.query_pairs().any(|(k, v)| k == "dryRun" && v == "All"));
+    let in_body = serde_json::from_slice::<Value>(body).is_ok_and(|v| {
+        v["dryRun"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x == "All"))
+    });
     in_query || in_body
 }
 
@@ -497,7 +499,6 @@ async fn pod_exec(
     State(s): State<AppState>,
     mut headers: axum::http::HeaderMap,
     axum::extract::Query(p): axum::extract::Query<PodExec>,
-    req_uri: axum::http::Uri,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> ApiResult<Response> {
     let c = ws_claims(&s, &mut headers, p.token.as_deref())?;
@@ -519,7 +520,15 @@ async fn pod_exec(
             )
         }
         kube::Target::Agent { .. } => {
-            format!("/websocket/pod?{}", req_uri.query().unwrap_or(""))
+            // Rebuilt without `token`, so the caller's JWT never reaches the agent.
+            format!(
+                "/websocket/pod?endpointId={}&namespace={}&podName={}&containerName={}&command={}",
+                p.endpoint_id,
+                encode(&p.namespace),
+                encode(&p.pod_name),
+                encode(&p.container_name),
+                encode(&p.command)
+            )
         }
     };
     Ok(ws.on_upgrade(move |w| async move {
@@ -1505,12 +1514,15 @@ mod tests {
     #[test]
     fn dry_run_deletes() {
         assert!(is_dry_run(Some("dryRun=All"), b""));
+        assert!(is_dry_run(Some("a=1&dryRun=%41ll"), b""));
         assert!(is_dry_run(None, br#"{"dryRun":["All"]}"#));
         assert!(!is_dry_run(
             Some("propagationPolicy=Foreground"),
             br#"{"dryRun":[]}"#
         ));
         assert!(!is_dry_run(None, b""));
+        assert!(!is_dry_run(Some("dryRun=x"), b""));
+        assert!(!is_dry_run(Some("dryRun"), br#"{"dryRun":["x"]}"#));
     }
 
     #[test]

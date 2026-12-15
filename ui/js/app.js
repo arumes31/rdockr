@@ -265,9 +265,24 @@ function authPage(path) {
   err, h('button', { type: 'submit', class: 'btn btn-primary wide' }, setup ? 'Create administrator' : 'Login'));
   clear(app, h('div', { class: 'auth' }, h('div', { class: 'auth-band' }), form));
   user.focus();
+  if (!setup) {
+    get('/api/settings/public').then((s) => {
+      if (s.OAuthLoginURI) form.append(h('a', { class: 'btn wide', href: s.OAuthLoginURI }, 'Login with OAuth'));
+    }).catch(() => {});
+  }
+}
+
+// The OAuth provider redirects back to /?code=…&state=…: trade the code for a session.
+async function oauthReturn() {
+  const q = new URLSearchParams(location.search);
+  if (!q.get('code')) return;
+  history.replaceState(null, '', location.pathname + '#/dashboard');
+  try {
+    await post('/api/auth/oauth/validate', { code: q.get('code'), state: q.get('state') || '' });
+  } catch (e) { location.hash = '#/login'; notify(e.message, 'err'); }
 }
 
 setUnauthorizedHandler(() => { ctx.me = null; if (!location.hash.startsWith('#/login')) location.hash = '#/login'; });
 window.addEventListener('hashchange', () => { if (ctx.env && loadedEnv !== ctx.env.Id) boot(); else route(); });
 export const refreshEnv = boot;
-route();
+oauthReturn().then(route);

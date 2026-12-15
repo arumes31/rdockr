@@ -74,6 +74,7 @@ async fn kubectl(
     let (server, task) = serve_target(t).await.map_err(|e| e.to_string())?;
     let dir = std::env::temp_dir().join(format!("rdockr-kubectl-{}", uuid::Uuid::new_v4()));
     let path = dir.join("config");
+    let _cleanup = Cleanup(task, dir.clone());
     let write = || -> std::io::Result<()> {
         use std::io::Write;
         std::fs::create_dir(&dir)?;
@@ -113,10 +114,17 @@ async fn kubectl(
             stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
         })
     };
-    let r = run.await;
-    task.abort();
-    let _ = std::fs::remove_dir_all(&dir);
-    r
+    run.await
+}
+
+/// Stops the credentialed proxy and removes the kubeconfig, also when the request is dropped.
+struct Cleanup(tokio::task::JoinHandle<()>, std::path::PathBuf);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        self.0.abort();
+        let _ = std::fs::remove_dir_all(&self.1);
+    }
 }
 
 /// Kubernetes kinds and names never start with `-`; such a value would be a kubectl flag.
@@ -508,6 +516,18 @@ async fn drain(
 mod tests {
     use super::*;
     use crate::api::testutil::*;
+
+    #[tokio::test]
+    async fn cleanup_on_drop() {
+        let dir = std::env::temp_dir().join(format!("rdockr-kc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let task = tokio::spawn(std::future::pending::<()>());
+        let abort = task.abort_handle();
+        drop(Cleanup(task, dir.clone()));
+        tokio::task::yield_now().await;
+        assert!(abort.is_finished());
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn agent_skip_selector() {

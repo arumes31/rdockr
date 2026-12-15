@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Stage 1: build the rdockr binary.
-FROM rust:1-slim AS build
+FROM rust:1-slim@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY vendor vendor
@@ -8,13 +8,13 @@ COPY src src
 RUN cargo build --release --locked
 
 # Stage 2: runtime with the tools rdockr shells out to.
-FROM debian:stable-slim
+FROM debian:stable-slim@sha256:a64d9dbf633e2a2503afac76be521dc25d9b5765150b30d31a3914d4ae969cab
 LABEL org.opencontainers.image.source="https://github.com/arumes31/rdockr" \
       org.opencontainers.image.description="Self-hosted web UI and API for Docker, Swarm and Kubernetes" \
       org.opencontainers.image.licenses="MIT"
 # docker CLI + compose plugin for stacks (static binaries).
-COPY --from=docker:cli /usr/local/bin/docker /usr/local/bin/docker
-COPY --from=docker:cli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
+COPY --from=docker:29.10.2-cli@sha256:7033d6e9290fd5ef08d3844decb87257ec87670a62865d5be57f8fa10bbb3a08 /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker:29.10.2-cli@sha256:7033d6e9290fd5ef08d3844decb87257ec87670a62865d5be57f8fa10bbb3a08 /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
 # kubectl for the Kubernetes describe, manifest dry run and node drain routes.
 COPY --from=registry.k8s.io/kubectl:v1.35.9 /bin/kubectl /usr/local/bin/kubectl
 # git for GitOps stacks; ca-certificates for https remotes and templates; curl for HEALTHCHECK.

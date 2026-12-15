@@ -391,8 +391,8 @@ mod tests {
             StatusCode::CONFLICT
         );
 
-        let lt = login_as(&app, "lead", PW).await;
-        let et = login_as(&app, "eve", PW).await;
+        let lt = login_as(&app, "lead", test_pw()).await;
+        let et = login_as(&app, "eve", test_pw()).await;
         // A leader adds a plain member to their own team ...
         let (st, bm) = call(
             &app,

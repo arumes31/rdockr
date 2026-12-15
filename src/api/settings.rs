@@ -278,7 +278,7 @@ mod tests {
         .await;
 
         create_user(&app, &jwt, "bob", 2).await;
-        let ut = login_as(&app, "bob", PW).await;
+        let ut = login_as(&app, "bob", test_pw()).await;
         for (m, b) in [("GET", json!({})), ("PUT", json!({"LogoURL":"y"}))] {
             assert_eq!(
                 call(&app, m, "/api/settings", Some(&ut), b).await.0,

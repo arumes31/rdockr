@@ -5,9 +5,9 @@ use crate::{AppState, db};
 use axum::{
     Extension, Json, Router,
     extract::State,
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use ldap3::{LdapConnAsync, LdapConnSettings, Scope, SearchEntry, ldap_escape};
 use serde_json::{Value, json};
@@ -15,9 +15,60 @@ use std::time::Duration;
 
 pub const SETTINGS_BUCKET: &str = "settings";
 
-/// Routes that need no login (`/api/auth/oauth/validate`).
+/// Routes that need no login (OAuth login redirect and code validation).
 pub fn open_routes() -> Router<AppState> {
-    Router::new().route("/api/auth/oauth/validate", post(oauth_validate))
+    Router::new()
+        .route("/api/auth/oauth/login", get(oauth_login))
+        .route("/api/auth/oauth/validate", post(oauth_validate))
+}
+
+/// Cookie holding the OAuth `state` between the login redirect and the code validation.
+const STATE_COOKIE: &str = "rdockr_oauth_state";
+
+/// Redirects to the provider's authorization URL with a fresh `state`, kept in a cookie.
+async fn oauth_login(State(st): State<AppState>) -> ApiResult<Response> {
+    let (settings, flag) = {
+        let c = st.db.lock().unwrap();
+        (settings(&c)?, auth::secure_flag(&c)?)
+    };
+    let o = &settings["OAuthSettings"];
+    if auth_method(&settings) != 3 {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "OAuth authentication is not enabled",
+            "OAuth authentication is not enabled",
+        ));
+    }
+    let mut url = reqwest::Url::parse(s(o, "AuthorizationURI"))
+        .map_err(|_| super::bad_request("Invalid OAuth authorization URL"))?;
+    let state = uuid::Uuid::new_v4().simple().to_string();
+    url.query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", s(o, "ClientID"))
+        .append_pair("redirect_uri", s(o, "RedirectURI"))
+        .append_pair("scope", s(o, "Scopes"))
+        .append_pair("state", &state);
+    // Lax: the provider's redirect back is a top-level cross-site navigation.
+    let cookie = format!(
+        "{STATE_COOKIE}={state}; Path=/api/auth/oauth; HttpOnly; SameSite=Lax; Max-Age=600{flag}"
+    );
+    Ok((
+        StatusCode::FOUND,
+        [
+            (header::SET_COOKIE, cookie),
+            (header::LOCATION, url.to_string()),
+        ],
+    )
+        .into_response())
+}
+
+fn state_cookie(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|kv| kv.trim().strip_prefix(STATE_COOKIE)?.strip_prefix('='))
 }
 
 pub fn routes() -> Router<AppState> {
@@ -157,6 +208,17 @@ pub async fn ldap_authenticate(l: &Value, username: &str, password: &str) -> Res
     Ok(ok)
 }
 
+/// The UI never gets the stored password back, so an empty one means "keep the stored one",
+/// but only for the stored server and reader: never send it to another URL or DN.
+fn keep_stored_password(l: &mut Value, stored: &Value) {
+    if s(l, "Password").is_empty()
+        && l["URL"] == stored["URL"]
+        && l["ReaderDN"] == stored["ReaderDN"]
+    {
+        l["Password"] = stored["Password"].clone();
+    }
+}
+
 async fn ldap_check(
     State(st): State<AppState>,
     Extension(c): Extension<Claims>,
@@ -167,11 +229,8 @@ async fn ldap_check(
     if !l.is_object() {
         l = json!({});
     }
-    // The UI never gets the stored password back, so an empty one means "keep the stored one".
-    if s(&l, "Password").is_empty() {
-        let stored = settings(&st.db.lock().unwrap())?;
-        l["Password"] = stored["LDAPSettings"]["Password"].clone();
-    }
+    let stored = settings(&st.db.lock().unwrap())?;
+    keep_stored_password(&mut l, &stored["LDAPSettings"]);
     let mut ldap = ldap_connect(&l).await.map_err(|e| {
         err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -252,6 +311,7 @@ async fn oauth_username(o: &Value, code: &str) -> Result<String, String> {
 
 async fn oauth_validate(
     State(st): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
     let settings = settings(&st.db.lock().unwrap())?;
@@ -266,10 +326,22 @@ async fn oauth_validate(
     if code.is_empty() {
         return Err(super::bad_request("Invalid OAuth authorization code"));
     }
+    // CSRF: the state must be the one this browser got at the login redirect.
+    let state = body["state"].as_str().unwrap_or("");
+    if !state_cookie(&headers)
+        .is_some_and(|c| !c.is_empty() && auth::constant_time_eq(c.as_bytes(), state.as_bytes()))
+    {
+        return Err(err(
+            StatusCode::UNAUTHORIZED,
+            "Invalid OAuth state",
+            "Invalid OAuth state",
+        ));
+    }
     let o = &settings["OAuthSettings"];
     let name = oauth_username(o, code)
         .await
         .map_err(|e| oauth_failed(&e))?;
+    let mut joined_team = false;
     let user = {
         let c = st.db.lock().unwrap();
         match users::by_name(&c, &name)? {
@@ -278,7 +350,8 @@ async fn oauth_validate(
                 let u = users::create(&c, &name, "", 2)?;
                 if let Some(team) = o["DefaultTeamID"].as_i64().filter(|t| *t != 0) {
                     let mut m = json!({"UserID": u["Id"], "TeamID": team, "Role": 2});
-                    db::insert(&c, "team_memberships", &mut m)?;
+                    db::insert(&c, super::access::MEMBERSHIPS, &mut m)?;
+                    joined_team = true;
                 }
                 u
             }
@@ -291,13 +364,21 @@ async fn oauth_validate(
             }
         }
     };
+    if joined_team {
+        super::kube_access::reconcile(&st, None, None);
+    }
     let jwt = auth::issue_token(&st, &user).map_err(|e| internal(e.details))?;
-    let secs = super::settings::session_secs(&st.db.lock().unwrap())?;
-    Ok((
-        [(header::SET_COOKIE, auth::session_cookie(&jwt, secs))],
-        Json(json!({ "jwt": jwt })),
-    )
-        .into_response())
+    let (cookie, flag) = {
+        let c = st.db.lock().unwrap();
+        let cookie = auth::session_cookie(&c, &jwt, super::settings::session_secs(&c)?)?;
+        (cookie, auth::secure_flag(&c)?)
+    };
+    let clear =
+        format!("{STATE_COOKIE}=; Path=/api/auth/oauth; HttpOnly; SameSite=Lax; Max-Age=0{flag}");
+    let mut res = ([(header::SET_COOKIE, cookie)], Json(json!({ "jwt": jwt }))).into_response();
+    res.headers_mut()
+        .append(header::SET_COOKIE, clear.parse().map_err(internal)?);
+    Ok(res)
 }
 
 #[cfg(test)]
@@ -384,18 +465,64 @@ mod tests {
         let oauth = |auto: bool| {
             json!({"AuthenticationMethod": 3, "OAuthSettings": {
                 "ClientID":"cid","ClientSecret":"sec","AccessTokenURI": format!("{base}/token"),
+                "AuthorizationURI": format!("{base}/authorize"), "Scopes": "openid email",
                 "ResourceURI": format!("{base}/user"),"RedirectURI":"http://x","UserIdentifier":"login",
                 "OAuthAutoCreateUsers": auto, "DefaultTeamID": 0}})
         };
-        let v = |c: &str| json!({"code": c});
+        let ck = [("cookie", "rdockr_oauth_state=st1")];
+        let v = |c: &str| json!({"code": c, "state": "st1"});
+        const V: &str = "/api/auth/oauth/validate";
         let app = app_with_settings(oauth(false));
-        let (st, _) = call(&app, "POST", "/api/auth/oauth/validate", None, v("good")).await;
+        let (st, _) = call_h(&app, "POST", V, &ck, v("good")).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "no auto-create");
-        let (st, _) = call(&app, "POST", "/api/auth/oauth/validate", None, v("bad")).await;
+        let (st, _) = call_h(&app, "POST", V, &ck, v("bad")).await;
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+        let (st, _) = call_h(&app, "POST", V, &[], v("good")).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "no state cookie");
+        let (st, _) = call_h(
+            &app,
+            "POST",
+            V,
+            &[("cookie", "rdockr_oauth_state=other")],
+            v("good"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "wrong state");
+        let (st, _) = call_h(&app, "POST", V, &ck, json!({"code": "good"})).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "missing state");
+
+        // The login redirect carries the settings and a state that matches its cookie.
+        use tower::ServiceExt;
+        let res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/api/auth/oauth/login")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FOUND);
+        let loc = reqwest::Url::parse(res.headers()["location"].to_str().unwrap()).unwrap();
+        let q: std::collections::HashMap<_, _> = loc.query_pairs().into_owned().collect();
+        assert_eq!(loc.path(), "/authorize");
+        assert_eq!(
+            (
+                q["client_id"].as_str(),
+                q["redirect_uri"].as_str(),
+                q["scope"].as_str()
+            ),
+            ("cid", "http://x", "openid email")
+        );
+        let cookie = res.headers()["set-cookie"].to_str().unwrap();
+        assert!(
+            cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax"),
+            "{cookie}"
+        );
+        assert!(cookie.starts_with(&format!("rdockr_oauth_state={};", q["state"])));
 
         let app = app_with_settings(oauth(true));
-        let (st, b) = call(&app, "POST", "/api/auth/oauth/validate", None, v("good")).await;
+        let (st, b) = call_h(&app, "POST", "/api/auth/oauth/validate", &ck, v("good")).await;
         assert_eq!(st, StatusCode::OK);
         let jwt = b["jwt"].as_str().unwrap();
         let (st, me) = call(&app, "GET", "/api/users/me", Some(jwt), json!({})).await;
@@ -405,8 +532,10 @@ mod tests {
         );
 
         let app = app_with_settings(json!({"AuthenticationMethod": 1}));
-        let (st, _) = call(&app, "POST", "/api/auth/oauth/validate", None, v("good")).await;
+        let (st, _) = call_h(&app, "POST", "/api/auth/oauth/validate", &ck, v("good")).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "OAuth disabled");
+        let (st, _) = call(&app, "GET", "/api/auth/oauth/login", None, json!({})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "OAuth login disabled");
     }
 
     /// Live test against an OpenLDAP server (bitnami defaults: dc=example,dc=org, admin /
@@ -458,6 +587,48 @@ mod tests {
         assert_eq!(me["Role"], 2, "auto-created standard user");
     }
 
+    #[test]
+    fn stored_password_only_for_same_server() {
+        let stored = json!({"URL":"h:389","ReaderDN":"cn=r","Password":"secret"});
+        let mut same = json!({"URL":"h:389","ReaderDN":"cn=r","Password":""});
+        keep_stored_password(&mut same, &stored);
+        assert_eq!(same["Password"], "secret");
+        for mut other in [
+            json!({"URL":"evil:389","ReaderDN":"cn=r","Password":""}),
+            json!({"URL":"h:389","ReaderDN":"cn=x","Password":""}),
+        ] {
+            keep_stored_password(&mut other, &stored);
+            assert_eq!(other["Password"], "", "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_default_team_membership() {
+        let base = mock_provider().await;
+        let st = state(None);
+        let settings = json!({"AuthenticationMethod": 3, "OAuthSettings": {
+            "ClientID":"cid","ClientSecret":"sec","AccessTokenURI": format!("{base}/token"),
+            "ResourceURI": format!("{base}/user"),"RedirectURI":"http://x","UserIdentifier":"login",
+            "OAuthAutoCreateUsers": true, "DefaultTeamID": 5}});
+        db::put(&st.db.lock().unwrap(), SETTINGS_BUCKET, 1, &settings).unwrap();
+        let app = crate::api::router(st.clone(), "/nonexistent");
+        let (s, _) = call_h(
+            &app,
+            "POST",
+            "/api/auth/oauth/validate",
+            &[("cookie", "rdockr_oauth_state=s")],
+            json!({"code":"good","state":"s"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let ms = db::list(&st.db.lock().unwrap(), crate::api::access::MEMBERSHIPS).unwrap();
+        assert_eq!(ms.len(), 1);
+        assert_eq!(
+            (ms[0]["TeamID"].as_i64(), ms[0]["Role"].as_i64()),
+            (Some(5), Some(2))
+        );
+    }
+
     #[tokio::test]
     async fn initial_admin_keeps_internal_login() {
         let st = state(None);
@@ -470,15 +641,10 @@ mod tests {
             json!({"Username":"admin","Password":"averylongpassword"}),
         )
         .await;
+        let hash = auth::hash_password("averylongpassword").await.unwrap();
         {
             let c = st.db.lock().unwrap();
-            users::create(
-                &c,
-                "bob",
-                &auth::hash_password("averylongpassword").unwrap(),
-                2,
-            )
-            .unwrap();
+            users::create(&c, "bob", &hash, 2).unwrap();
             db::put(&c, SETTINGS_BUCKET, 1, &json!({"AuthenticationMethod": 3})).unwrap();
         }
         login_as(&app, "admin", "averylongpassword").await;

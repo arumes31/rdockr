@@ -43,10 +43,38 @@ pub fn normalize_name(name: &str) -> Option<String> {
 }
 
 /// Env var names go to the docker CLI as process env, so reject anything odd.
+/// Names are also checked against those that would steer the docker CLI process itself,
+/// since `docker stack deploy` has no --env-file and gets them as process env.
 fn valid_env_name(n: &str) -> bool {
+    env_name_chars(n)
+        && n != "PATH"
+        && !["DOCKER_", "COMPOSE_", "LD_"]
+            .iter()
+            .any(|p| n.starts_with(p))
+}
+
+/// `[A-Za-z_][A-Za-z0-9_]*`.
+pub(super) fn env_name_chars(n: &str) -> bool {
     !n.is_empty()
         && !n.starts_with(|c: char| c.is_ascii_digit())
         && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The stack `Env` as process env pairs for `docker stack deploy`.
+pub(super) fn env_pairs(env: &Value) -> ApiResult<Vec<(String, String)>> {
+    match env {
+        Value::Null => Ok(vec![]),
+        Value::Array(a) => a
+            .iter()
+            .map(|e| {
+                let n = e["name"].as_str().unwrap_or("");
+                valid_env_name(n)
+                    .then(|| (n.to_string(), e["value"].as_str().unwrap_or("").to_string()))
+                    .ok_or_else(|| bad_request("Invalid environment variable name"))
+            })
+            .collect(),
+        _ => Err(bad_request("Invalid Env")),
+    }
 }
 
 struct Payload {
@@ -115,19 +143,7 @@ async fn create(s: AppState, c: Claims, q: EndpointQuery, p: Payload) -> ApiResu
     if p.content.trim().is_empty() {
         return Err(bad_request("Invalid stack file content"));
     }
-    let env: Vec<(String, String)> = match &p.env {
-        Value::Null => vec![],
-        Value::Array(a) => a
-            .iter()
-            .map(|e| {
-                let n = e["name"].as_str().unwrap_or("");
-                valid_env_name(n)
-                    .then(|| (n.to_string(), e["value"].as_str().unwrap_or("").to_string()))
-                    .ok_or_else(|| bad_request("Invalid environment variable name"))
-            })
-            .collect::<ApiResult<_>>()?,
-        _ => return Err(bad_request("Invalid Env")),
-    };
+    let env = env_pairs(&p.env)?;
     let socket = socket_of(&endpoints::load(&s, eid)?)?;
     let mut stack = json!({
         "Name": name, "Type": 1, "EndpointId": eid, "SwarmId": p.swarm_id,
@@ -162,7 +178,7 @@ async fn create(s: AppState, c: Claims, q: EndpointQuery, p: Payload) -> ApiResu
         tokio::fs::write(&file, &p.content)
             .await
             .map_err(|e| e.to_string())?;
-        stack_deploy(&socket, &file, &name, &env).await
+        stack_deploy(&socket, &file, &name, &env, false).await
     }
     .await;
     let conn = s.db.lock().unwrap();
@@ -181,18 +197,24 @@ async fn create(s: AppState, c: Claims, q: EndpointQuery, p: Payload) -> ApiResu
 
 /// `docker stack deploy`, args only (no shell); the stack env is passed as process env so the
 /// CLI can interpolate it into the compose file.
-async fn stack_deploy(
+pub(super) async fn stack_deploy(
     socket: &str,
     file: &str,
     name: &str,
     env: &[(String, String)],
+    prune: bool,
 ) -> Result<(), String> {
-    let out = tokio::process::Command::new("docker")
+    let limit = super::gitops::DEPLOY_TIMEOUT;
+    let run = tokio::process::Command::new("docker")
         .args(["--host", &format!("unix://{socket}"), "stack", "deploy"])
+        .args(prune.then_some("--prune"))
         .args(["--with-registry-auth", "--compose-file", file, name])
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .output()
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(limit, run)
         .await
+        .map_err(|_| format!("docker stack deploy timed out after {}s", limit.as_secs()))?
         .map_err(|e| format!("unable to run the docker CLI: {e}"))?;
     if out.status.success() {
         Ok(())
@@ -342,6 +364,15 @@ mod tests {
         assert_eq!(normalize_name("-x"), None);
         assert_eq!(normalize_name("  "), None);
         assert!(valid_env_name("A_1") && !valid_env_name("1A") && !valid_env_name("A=B"));
+        for n in [
+            "PATH",
+            "LD_PRELOAD",
+            "DOCKER_HOST",
+            "DOCKER_CONFIG",
+            "COMPOSE_FILE",
+        ] {
+            assert!(!valid_env_name(n), "{n}");
+        }
     }
 
     #[tokio::test]

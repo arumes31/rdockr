@@ -10,12 +10,16 @@ const principals = async () => {
   return { users, teams };
 };
 
-/** Checkbox list of { id, label }; returns { el, value() -> ids }. */
+/**
+ * Checkbox list of { id, label }; returns { el, value() -> ids }. Selected ids the list cannot
+ * show (e.g. teams a non-admin isn't in) stay in value(), so saving never drops them.
+ */
 function picker(legend, items, selected) {
+  const hidden = selected.filter((id) => !items.some((it) => it.id === id));
   const boxes = items.map((it) => [it.id, h('input', { type: 'checkbox', checked: selected.includes(it.id) })]);
   const el = h('fieldset', { class: 'picker' }, h('legend', {}, legend),
     items.length ? boxes.map(([, b], i) => h('label', { class: 'chk' }, b, items[i].label)) : h('span', { class: 'muted' }, 'None'));
-  return { el, value: () => boxes.filter(([, b]) => b.checked).map(([id]) => id) };
+  return { el, value: () => [...hidden, ...boxes.filter(([, b]) => b.checked).map(([id]) => id)] };
 }
 
 const userItems = (users) => users.filter((u) => u.Role !== 1).map((u) => ({ id: u.Id, label: u.Username }));
@@ -44,7 +48,7 @@ export async function accessSection(rc, resourceId, type, onSaved) {
   const form = h('form', { onchange: () => { restricted.hidden = form.querySelector(`input[name=${name}]:checked`).value !== 'restricted'; }, onsubmit: async (e) => {
     e.preventDefault();
     const m = form.querySelector(`input[name=${name}]:checked`).value;
-    const body = { Public: m === 'public', AdministratorsOnly: m === 'admins', Users: m === 'restricted' ? up.value() : [], Teams: m === 'restricted' ? tp.value() : [] };
+    const body = { Public: m === 'public', AdministratorsOnly: m === 'admins', Users: m === 'admins' ? [] : up.value(), Teams: m === 'admins' ? [] : tp.value() };
     try {
       const saved = own ? await put(`/api/resource_controls/${rc.Id}`, body) : await post('/api/resource_controls', { ...body, ResourceID: resourceId, Type: type });
       toast('Access control saved');

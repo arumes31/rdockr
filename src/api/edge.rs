@@ -67,7 +67,9 @@ pub fn create(
     e["ContainerEngine"] = engine.into();
     e["EdgeCheckinInterval"] = checkin.into();
     e["EdgeID"] = "".into();
-    e["UserTrusted"] = true.into();
+    // An admin must trust the device (PUT UserTrusted) before a tunnel opens: the first poll
+    // binds whichever agent claims the Edge ID.
+    e["UserTrusted"] = false.into();
     let id = db::insert(conn, endpoints::BUCKET, &mut e)?;
     e["EdgeKey"] = edge_key(rdockr_url, &host, id).into();
     db::put(conn, endpoints::BUCKET, id, &e)?;
@@ -184,7 +186,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_and_poll() {
-        let st = state(None);
+        let (app, jwt, st) = app_with_admin_state(state(None)).await;
         let e = create(
             &st.db.lock().unwrap(),
             "edge",
@@ -195,7 +197,7 @@ mod tests {
         .unwrap();
         assert_eq!((e["Id"].as_i64(), &e["Type"]), (Some(2), &json!(4)));
         assert_eq!(e["URL"], "rdockr");
-        let app = crate::api::router(st, "/nonexistent");
+        assert_eq!(e["UserTrusted"], false);
         let poll = |id: &'static str, plat: &'static str| {
             let app = app.clone();
             async move {
@@ -239,5 +241,34 @@ mod tests {
         )
         .await;
         assert_eq!(code, StatusCode::FORBIDDEN);
+        // Untrusted: no tunnel, so no credentials for the (possibly hijacking) agent.
+        let get = || {
+            db::get(&st.db.lock().unwrap(), endpoints::BUCKET, 2)
+                .unwrap()
+                .unwrap()
+        };
+        assert!(crate::tunnel::addr(&st, &get()).await.is_err());
+        assert_eq!(poll("a1", "1").await.1["credentials"], "");
+        // An admin trusts it through PUT; then the poll hands out credentials.
+        let (code, _) = call(
+            &app,
+            "PUT",
+            "/api/endpoints/2",
+            Some(&jwt),
+            json!({"UserTrusted": true}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(get()["UserTrusted"], true);
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            crate::tunnel::addr(&st, &get()),
+        )
+        .await;
+        assert_ne!(poll("a1", "1").await.1["credentials"], "");
+        // Deleting the environment drops its tunnel.
+        let (code, _) = call(&app, "DELETE", "/api/endpoints/2", Some(&jwt), json!(null)).await;
+        assert_eq!(code, StatusCode::NO_CONTENT);
+        assert_eq!(crate::tunnel::status(2).0, "IDLE");
     }
 }

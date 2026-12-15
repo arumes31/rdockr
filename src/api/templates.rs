@@ -32,6 +32,9 @@ pub fn routes() -> Router<AppState> {
 }
 
 static CACHE: Mutex<Option<(Instant, String, Value)>> = Mutex::new(None);
+/// The last failed fetch: not retried for a minute.
+static FAILED: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+const MAX_TEMPLATES_BYTES: usize = 5 << 20;
 
 /// The app templates: built in, or the file at the `TemplatesURL` setting (else
 /// `RDOCKR_TEMPLATES_URL`), cached for an hour (offline, an empty list).
@@ -57,7 +60,21 @@ async fn app_templates(State(s): State<AppState>) -> ApiResult<Json<Value>> {
 }
 
 async fn load_templates(url: &str) -> Value {
-    match fetch(url).await {
+    let recently_failed = FAILED
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|(at, u)| u == url && at.elapsed() < Duration::from_secs(60));
+    let fetched = if recently_failed {
+        None
+    } else {
+        let v = fetch(url).await;
+        if v.is_none() {
+            *FAILED.lock().unwrap() = Some((Instant::now(), url.to_string()));
+        }
+        v
+    };
+    match fetched {
         Some(v) => {
             *CACHE.lock().unwrap() = Some((Instant::now(), url.to_string(), v.clone()));
             v
@@ -76,18 +93,18 @@ async fn load_templates(url: &str) -> Value {
 async fn fetch(url: &str) -> Option<Value> {
     let c = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::limited(3))
         .build()
         .ok()?;
-    let v: Value = c
-        .get(url)
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json()
-        .await
-        .ok()?;
+    let mut res = c.get(url).send().await.ok()?.error_for_status().ok()?;
+    let mut body = Vec::new();
+    while let Some(chunk) = res.chunk().await.ok()? {
+        if body.len() + chunk.len() > MAX_TEMPLATES_BYTES {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let v: Value = serde_json::from_slice(&body).ok()?;
     v["templates"].is_array().then_some(v)
 }
 
@@ -332,6 +349,35 @@ mod tests {
     async fn app_templates_fail_soft() {
         let v = super::load_templates("http://127.0.0.1:1/none.json").await;
         assert_eq!(v, json!({"version":"3","templates":[]}));
+    }
+
+    #[tokio::test]
+    async fn app_templates_capped_and_negative_cached() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/big.json", l.local_addr().unwrap());
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = hits.clone();
+        tokio::spawn(async move {
+            // Valid JSON with a real template, padded past the cap: only the size rejects it.
+            let pad = " ".repeat(super::MAX_TEMPLATES_BYTES);
+            let big = format!(r#"{{"version":"3","templates":[{{"title":"t"}}]{pad}}}"#);
+            while let Ok((mut c, _)) = l.accept().await {
+                h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = c.read(&mut [0; 1024]).await;
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", big.len());
+                let _ = c.write_all(head.as_bytes()).await;
+                let _ = c.write_all(big.as_bytes()).await;
+            }
+        });
+        let empty = json!({"version":"3","templates":[]});
+        assert_eq!(super::load_templates(&url).await, empty);
+        assert_eq!(super::load_templates(&url).await, empty);
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "refetched"
+        );
     }
 
     #[test]

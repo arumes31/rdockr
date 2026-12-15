@@ -98,6 +98,7 @@ async fn update(
     }
     let conn = s.db.lock().unwrap();
     let mut rc = db::get(&conn, BUCKET, id)?.ok_or_else(rc_not_found)?;
+    let (mut users, mut team_ids) = (p.users.clone(), p.teams.clone());
     if !c.is_admin() {
         let teams = access::team_ids(&conn, c.id)?;
         let denied = |m: &str| err(StatusCode::FORBIDDEN, m, "Access denied to resource");
@@ -109,12 +110,35 @@ async fn update(
                 "Permission denied to make the resource control non-public",
             ));
         }
-        // Users may only grant access to themselves and to teams they belong to.
-        if p.users.iter().any(|u| *u != c.id) || p.teams.iter().any(|t| !teams.contains(t)) {
+        if rc["Public"] == true && !p.public {
+            return Err(denied(
+                "Permission denied to make the resource control non-public",
+            ));
+        }
+        // Users may keep existing entries and only add themselves and teams they belong to.
+        let ids = |list: &str, key: &str| -> Vec<i64> {
+            rc[list]
+                .as_array()
+                .map(|a| a.iter().filter_map(|e| e[key].as_i64()).collect())
+                .unwrap_or_default()
+        };
+        let (old_users, old_teams) = (ids("UserAccesses", "UserId"), ids("TeamAccesses", "TeamId"));
+        // A public control keeps its grants: the editor sends empty lists for "Public".
+        if p.public {
+            users.extend(old_users.iter().filter(|u| !p.users.contains(u)));
+            team_ids.extend(old_teams.iter().filter(|t| !p.teams.contains(t)));
+        }
+        let added = p.users.iter().any(|u| *u != c.id && !old_users.contains(u))
+            || p.teams
+                .iter()
+                .any(|t| !teams.contains(t) && !old_teams.contains(t));
+        let removed = old_users.iter().any(|u| !users.contains(u))
+            || old_teams.iter().any(|t| !team_ids.contains(t));
+        if added || removed {
             return Err(denied("Permission denied to update the resource control"));
         }
     }
-    let fresh = access::new_rc("", 0, &p.users, &p.teams);
+    let fresh = access::new_rc("", 0, &users, &team_ids);
     rc["UserAccesses"] = fresh["UserAccesses"].clone();
     rc["TeamAccesses"] = fresh["TeamAccesses"].clone();
     rc["Public"] = p.public.into();
@@ -143,12 +167,35 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
+    async fn editor_keeps_grants_of_teams_it_cannot_see() {
+        let (app, admin) = app_with_admin().await;
+        let bob = create_user(&app, &admin, "bob", 2).await;
+        let a = Some(admin.as_str());
+        let (_, t1) = call(&app, "POST", "/api/teams", a, json!({"Name": "t1"})).await;
+        let (_, t2) = call(&app, "POST", "/api/teams", a, json!({"Name": "t2"})).await;
+        let m = json!({"UserID": bob, "TeamID": t1["Id"], "Role": 2});
+        call(&app, "POST", "/api/team_memberships", a, m).await;
+        let body = json!({"ResourceID":"vol_y","Type":3,"Teams":[t1["Id"], t2["Id"]]});
+        let (_, rc) = call(&app, "POST", "/api/resource_controls", a, body).await;
+        let url = format!("/api/resource_controls/{}", rc["Id"]);
+        let bt = login_as(&app, "bob", test_pw()).await;
+        // What the UI sends: the hidden team t2 kept, bob added.
+        let keep = json!({"Users":[bob],"Teams":[t1["Id"], t2["Id"]]});
+        let (st, rc) = call(&app, "PUT", &url, Some(&bt), keep).await;
+        assert_eq!(st, StatusCode::OK, "{rc}");
+        assert_eq!(rc["TeamAccesses"].as_array().unwrap().len(), 2);
+        let drop = json!({"Users":[bob],"Teams":[t1["Id"]]});
+        let st = call(&app, "PUT", &url, Some(&bt), drop).await.0;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
     async fn sharing_rules() {
         let (app, admin) = app_with_admin().await;
         let bob = create_user(&app, &admin, "bob", 2).await;
         let eve = create_user(&app, &admin, "eve", 2).await;
-        let bt = login_as(&app, "bob", PW).await;
-        let et = login_as(&app, "eve", PW).await;
+        let bt = login_as(&app, "bob", test_pw()).await;
+        let et = login_as(&app, "eve", test_pw()).await;
         let body = json!({"ResourceID":"vol_x","Type":3,"Users":[bob]});
         assert_eq!(
             call(
@@ -204,6 +251,22 @@ mod tests {
         )
         .await;
         assert_eq!((st, &rc2["Public"]), (StatusCode::OK, &json!(true)));
+        let (st, _) = call(&app, "PUT", &url, Some(&bt), json!({"Users": [bob]})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "users cannot turn Public off");
+        let both = json!({"Public": true, "Users": [bob, eve]});
+        assert_eq!(
+            call(&app, "PUT", &url, Some(&admin), both.clone()).await.0,
+            StatusCode::OK
+        );
+        // The access editor's "Public" payload: empty lists keep the existing grants.
+        let editor = json!({"Public": true, "AdministratorsOnly": false, "Users": [], "Teams": []});
+        let (st, rc3) = call(&app, "PUT", &url, Some(&bt), editor).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(rc3["UserAccesses"].as_array().unwrap().len(), 2, "eve kept");
+        assert_eq!(
+            call(&app, "PUT", &url, Some(&bt), both).await.0,
+            StatusCode::OK
+        );
         assert_eq!(
             call(&app, "DELETE", &url, Some(&bt), json!({})).await.0,
             StatusCode::FORBIDDEN

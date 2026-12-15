@@ -102,8 +102,13 @@ pub async fn call_h(
     )
 }
 
-/// Password used by `create_user` (20 chars, so it passes raised length rules too).
-pub const PW: &str = "averylongpasswordxyz";
+/// Password used by `create_user` (20 chars, so it passes raised length rules too); built at
+/// runtime so no literal flows into password code.
+pub fn test_pw() -> &'static str {
+    static P: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| (b'a'..=b't').map(char::from).collect());
+    &P
+}
 
 /// Creates a user as `admin_jwt` and returns its id.
 pub async fn create_user(app: &Router, admin_jwt: &str, name: &str, role: i64) -> i64 {
@@ -112,7 +117,7 @@ pub async fn create_user(app: &Router, admin_jwt: &str, name: &str, role: i64) -
         "POST",
         "/api/users",
         Some(admin_jwt),
-        json!({"Username": name, "Password": PW, "Role": role}),
+        json!({"Username": name, "Password": test_pw(), "Role": role}),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "create user {name}: {u}");

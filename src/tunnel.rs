@@ -17,6 +17,7 @@ use russh::keys::ssh_key::private::{EcdsaKeypair, KeypairData};
 use russh::server::{Auth, Handle, Session};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -33,6 +34,40 @@ struct Tunnel {
     /// Encrypted once: the nonce is random, a new one per poll would change the poll ETag.
     credentials: String,
     last: Instant,
+    /// Proxied streams open right now: a tunnel in use never idles out.
+    active: Arc<AtomicUsize>,
+    /// The agent session (and its reverse-port listener), ended when the tunnel goes away.
+    session: Option<(Handle, tokio::task::AbortHandle)>,
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        if let Some((h, l)) = self.session.take() {
+            l.abort();
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let _ = h
+                        .disconnect(
+                            russh::Disconnect::ByApplication,
+                            "tunnel closed".into(),
+                            "".into(),
+                        )
+                        .await;
+                });
+            }
+        }
+    }
+}
+
+/// Drops the tunnel of a deleted environment: its credentials stop working and its listener stops.
+pub fn close(id: i64) {
+    TUNNELS.lock().unwrap().remove(&id);
+}
+
+impl Tunnel {
+    fn expired(&self) -> bool {
+        self.last.elapsed() >= ACTIVE_TIMEOUT && self.active.load(Ordering::SeqCst) == 0
+    }
 }
 
 struct Keys {
@@ -77,7 +112,7 @@ fn p256_key(name: &str) -> p256::SecretKey {
     k
 }
 
-fn write_private(path: &std::path::Path, s: &str) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &std::path::Path, s: &str) -> std::io::Result<()> {
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -130,7 +165,7 @@ fn encrypt(data: &[u8], key: &str) -> Vec<u8> {
 pub fn status(id: i64) -> (&'static str, u16, String) {
     let mut t = TUNNELS.lock().unwrap();
     match t.get(&id) {
-        Some(x) if x.last.elapsed() < ACTIVE_TIMEOUT => ("REQUIRED", x.port, x.credentials.clone()),
+        Some(x) if !x.expired() => ("REQUIRED", x.port, x.credentials.clone()),
         Some(_) => {
             t.remove(&id);
             ("IDLE", 0, String::new())
@@ -151,13 +186,20 @@ fn unused_port(t: &HashMap<i64, Tunnel>) -> u16 {
 }
 
 /// Opens (or keeps) the tunnel of an Edge environment and returns its port.
-fn open(e: &Value) -> Result<u16, String> {
+fn open(s: &crate::AppState, e: &Value) -> Result<u16, String> {
     let id = e["Id"].as_i64().unwrap_or(0);
+    let mut t = TUNNELS.lock().unwrap();
+    // Re-read under the lock: a revoke or delete that lands before `close` runs is seen here,
+    // so a stale copy of the environment cannot reopen its tunnel.
+    let e = crate::db::get(&s.db.lock().unwrap(), crate::api::endpoints::BUCKET, id)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     let edge_id = e["EdgeID"].as_str().unwrap_or("");
-    if id == 0 || edge_id.is_empty() || e["UserTrusted"] == false {
+    if id == 0 || edge_id.is_empty() || e["UserTrusted"] != true {
         return Err("cannot open a tunnel for an invalid environment".into());
     }
-    let mut t = TUNNELS.lock().unwrap();
+    t.retain(|_, x| !x.expired());
     if let Some(x) = t.get_mut(&id) {
         x.last = Instant::now();
         return Ok(x.port);
@@ -174,6 +216,8 @@ fn open(e: &Value) -> Result<u16, String> {
             pass,
             credentials,
             last: Instant::now(),
+            active: Default::default(),
+            session: None,
         },
     );
     Ok(port)
@@ -181,8 +225,8 @@ fn open(e: &Value) -> Result<u16, String> {
 
 /// Opens the tunnel and waits (up to two check-in intervals) until
 /// the agent's reverse port accepts connections.
-pub async fn addr(e: &Value) -> Result<String, String> {
-    let port = open(e)?;
+pub async fn addr(s: &crate::AppState, e: &Value) -> Result<String, String> {
+    let port = open(s, e)?;
     let checkin = e["EdgeCheckinInterval"]
         .as_u64()
         .filter(|&i| i > 0)
@@ -306,7 +350,10 @@ impl russh::server::Handler for Agent {
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         let t = TUNNELS.lock().unwrap();
-        match t.values().find(|x| x.user == user && x.pass == password) {
+        match t.values().find(|x| {
+            let u = crate::api::auth::constant_time_eq(x.user.as_bytes(), user.as_bytes());
+            u & crate::api::auth::constant_time_eq(x.pass.as_bytes(), password.as_bytes())
+        }) {
             Some(x) => {
                 self.port = x.port;
                 Ok(Auth::Accept)
@@ -331,8 +378,16 @@ impl russh::server::Handler for Agent {
                 let Ok(l) = tokio::net::TcpListener::bind(("127.0.0.1", self.port)).await else {
                     return Ok(false);
                 };
+                let mut t = TUNNELS.lock().unwrap();
+                // The tunnel closed while the agent connected.
+                let Some(x) = t.values_mut().find(|x| x.port == self.port) else {
+                    return Ok(false);
+                };
                 let handle = session.handle();
-                self.listener = Some(tokio::spawn(serve(l, handle, remote)).abort_handle());
+                let task = tokio::spawn(serve(l, handle.clone(), remote, x.active.clone()));
+                let task = task.abort_handle();
+                self.listener = Some(task.clone());
+                x.session = Some((handle, task));
                 Ok(true)
             }
             _ => Ok(false),
@@ -340,16 +395,23 @@ impl russh::server::Handler for Agent {
     }
 }
 
-async fn serve(l: tokio::net::TcpListener, handle: Handle, remote: String) {
+async fn serve(
+    l: tokio::net::TcpListener,
+    handle: Handle,
+    remote: String,
+    active: Arc<AtomicUsize>,
+) {
     while let Ok((mut tcp, _)) = l.accept().await {
-        let (handle, remote) = (handle.clone(), remote.clone());
+        let (handle, remote, active) = (handle.clone(), remote.clone(), active.clone());
         tokio::spawn(async move {
             if let Ok(ch) = handle
                 .channel_open_custom("chisel".into(), remote.into_bytes())
                 .await
             {
                 let mut s = ch.into_stream();
+                active.fetch_add(1, Ordering::SeqCst);
                 let _ = tokio::io::copy_bidirectional(&mut tcp, &mut s).await;
+                active.fetch_sub(1, Ordering::SeqCst);
             }
         });
     }
@@ -358,6 +420,22 @@ async fn serve(l: tokio::net::TcpListener, handle: Handle, remote: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_stream_keeps_tunnel_alive() {
+        let x = Tunnel {
+            port: 1,
+            user: String::new(),
+            pass: String::new(),
+            credentials: String::new(),
+            last: Instant::now() - ACTIVE_TIMEOUT,
+            active: Default::default(),
+            session: None,
+        };
+        assert!(x.expired());
+        x.active.fetch_add(1, Ordering::SeqCst);
+        assert!(!x.expired());
+    }
 
     #[test]
     fn credentials_decrypt_like_the_agent() {
@@ -397,8 +475,18 @@ mod tests {
 
     #[test]
     fn open_needs_a_bound_agent() {
-        assert!(open(&serde_json::json!({"Id": 77, "EdgeID": ""})).is_err());
-        let p = open(&serde_json::json!({"Id": 77, "EdgeID": "a", "UserTrusted": true})).unwrap();
+        let s = crate::api::testutil::state(None);
+        let put = |e: serde_json::Value| {
+            crate::db::put(&s.db.lock().unwrap(), crate::api::endpoints::BUCKET, 77, &e).unwrap()
+        };
+        let trusted = serde_json::json!({"Id": 77, "EdgeID": "a", "UserTrusted": true});
+        put(serde_json::json!({"Id": 77, "EdgeID": ""}));
+        assert!(
+            open(&s, &trusted).is_err(),
+            "stale copy must not win over the stored one"
+        );
+        put(trusted.clone());
+        let p = open(&s, &trusted).unwrap();
         let (st, port, cred) = status(77);
         assert_eq!((st, port), ("REQUIRED", p));
         assert!(!cred.contains(':'));

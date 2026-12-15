@@ -247,6 +247,7 @@ async fn update(
         "TagIDs",
         "UserAccessPolicies",
         "TeamAccessPolicies",
+        "UserTrusted",
     ] {
         if let Some(v) = u.get(k) {
             // The update payload spells some fields differently from the stored object.
@@ -260,6 +261,9 @@ async fn update(
     }
     db::put(&conn, BUCKET, id, &e)?;
     drop(conn);
+    if u.get("UserTrusted").is_some_and(|v| v != true) {
+        crate::tunnel::close(id);
+    }
     // reconcileK8sServiceAccounts: lost access must not wait for the user's next request.
     if u.get("UserAccessPolicies").is_some() || u.get("TeamAccessPolicies").is_some() {
         super::kube_access::reconcile(&s, None, Some(id));
@@ -275,6 +279,7 @@ async fn remove(
     require_admin(&c)?;
     if db::delete(&s.db.lock().unwrap(), BUCKET, id)? {
         let _ = std::fs::remove_dir_all(tls_dir(id));
+        crate::tunnel::close(id);
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(endpoint_not_found(id))
