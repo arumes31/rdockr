@@ -624,6 +624,7 @@ function environments(el, { ctx }) {
       { key: 'URL', label: 'URL', render: (r) => h('code', {}, r.URL) },
       { key: 'grp', label: 'Group', text: (r) => groups.find((g) => g.Id === r.GroupId)?.Name || '', render: (r) => groups.find((g) => g.Id === r.GroupId)?.Name || '' },
       { key: 'tags', label: 'Tags', text: (r) => (r.TagIds || []).map((t) => tags.find((x) => x.ID === t)?.Name).join(' '), render: (r) => pills((r.TagIds || []).map((t) => tags.find((x) => x.ID === t)?.Name || t), 'green') },
+      { key: 'trust', label: 'Trusted', text: (r) => (r.UserTrusted === false ? 'no' : 'yes'), render: (r) => (r.UserTrusted === false ? pill('untrusted', 'red') : '') },
       { key: 'Id', label: 'Ref.', num: true },
     ],
     views: [{ label: 'By Group', group: (r) => groups.find((g) => g.Id === r.GroupId)?.Name || '' }, { label: 'Alphabetically', sort: (a, b) => a.Name.localeCompare(b.Name) }],
@@ -637,7 +638,9 @@ function environments(el, { ctx }) {
     (v) => put(`/api/endpoints/${r.Id}`, { Name: v.Name, URL: v.URL, GroupID: Number(v.GroupID) }).then(() => go(`#/environments?r=${Date.now()}`)), 'Save'),
     remove: (rows) => Promise.all(rows.map((r) => del(`/api/endpoints/${r.Id}`))),
     actions: [{ label: 'Use', icon: 'play', run: ([r]) => { localStorage.setItem('rdockr.env', r.Id); go('#/dashboard'); } },
-      { label: 'Access', icon: 'key', run: ([r]) => policyModal('/api/endpoints', r, () => go(`#/environments?r=${Date.now()}`)) }],
+      { label: 'Access', icon: 'key', run: ([r]) => policyModal('/api/endpoints', r, () => go(`#/environments?r=${Date.now()}`)) },
+      // Edge environments start untrusted: no tunnel until an admin trusts the bound agent.
+      { label: 'Trust', icon: 'check', run: ([r]) => put(`/api/endpoints/${r.Id}`, { UserTrusted: true }).then(() => go(`#/environments?r=${Date.now()}`)) }],
   });
 }
 

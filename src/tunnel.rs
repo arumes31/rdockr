@@ -33,6 +33,32 @@ struct Tunnel {
     /// Encrypted once: the nonce is random, a new one per poll would change the poll ETag.
     credentials: String,
     last: Instant,
+    /// The agent session (and its reverse-port listener), ended when the tunnel goes away.
+    session: Option<(Handle, tokio::task::AbortHandle)>,
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        if let Some((h, l)) = self.session.take() {
+            l.abort();
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let _ = h
+                        .disconnect(
+                            russh::Disconnect::ByApplication,
+                            "tunnel closed".into(),
+                            "".into(),
+                        )
+                        .await;
+                });
+            }
+        }
+    }
+}
+
+/// Drops the tunnel of a deleted environment: its credentials stop working and its listener stops.
+pub fn close(id: i64) {
+    TUNNELS.lock().unwrap().remove(&id);
 }
 
 struct Keys {
@@ -77,7 +103,7 @@ fn p256_key(name: &str) -> p256::SecretKey {
     k
 }
 
-fn write_private(path: &std::path::Path, s: &str) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &std::path::Path, s: &str) -> std::io::Result<()> {
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -154,10 +180,11 @@ fn unused_port(t: &HashMap<i64, Tunnel>) -> u16 {
 fn open(e: &Value) -> Result<u16, String> {
     let id = e["Id"].as_i64().unwrap_or(0);
     let edge_id = e["EdgeID"].as_str().unwrap_or("");
-    if id == 0 || edge_id.is_empty() || e["UserTrusted"] == false {
+    if id == 0 || edge_id.is_empty() || e["UserTrusted"] != true {
         return Err("cannot open a tunnel for an invalid environment".into());
     }
     let mut t = TUNNELS.lock().unwrap();
+    t.retain(|_, x| x.last.elapsed() < ACTIVE_TIMEOUT);
     if let Some(x) = t.get_mut(&id) {
         x.last = Instant::now();
         return Ok(x.port);
@@ -174,6 +201,7 @@ fn open(e: &Value) -> Result<u16, String> {
             pass,
             credentials,
             last: Instant::now(),
+            session: None,
         },
     );
     Ok(port)
@@ -332,7 +360,14 @@ impl russh::server::Handler for Agent {
                     return Ok(false);
                 };
                 let handle = session.handle();
-                self.listener = Some(tokio::spawn(serve(l, handle, remote)).abort_handle());
+                let task = tokio::spawn(serve(l, handle.clone(), remote)).abort_handle();
+                self.listener = Some(task.clone());
+                let mut t = TUNNELS.lock().unwrap();
+                match t.values_mut().find(|x| x.port == self.port) {
+                    Some(x) => x.session = Some((handle, task)),
+                    // The tunnel closed while the agent connected.
+                    None => task.abort(),
+                }
                 Ok(true)
             }
             _ => Ok(false),

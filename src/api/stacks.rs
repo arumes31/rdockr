@@ -102,20 +102,6 @@ fn save(s: &AppState, st: &Value) -> ApiResult<()> {
     Ok(db::put(&s.db.lock().unwrap(), BUCKET, id, &st)?)
 }
 
-/// `Env` is `[{"name": .., "value": ..}]`.
-fn env_pairs(env: &Value) -> Vec<(String, String)> {
-    env.as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|e| {
-            Some((
-                e["name"].as_str()?.to_string(),
-                e["value"].as_str().unwrap_or("").to_string(),
-            ))
-        })
-        .collect()
-}
-
 /// EntryPoint then AdditionalFiles; git stacks (gitops.rs) keep their repository's file names.
 fn compose_files(st: &Value) -> impl Iterator<Item = &str> {
     std::iter::once(st["EntryPoint"].as_str().unwrap_or(ENTRY)).chain(
@@ -132,28 +118,28 @@ async fn compose(s: &AppState, st: &Value, args: &[&str]) -> ApiResult<()> {
     let socket = socket_of(&endpoints::load(s, st["EndpointId"].as_i64().unwrap_or(0))?)?;
     let d = dir(st["Id"].as_i64().unwrap_or_default());
     let name = st["Name"].as_str().unwrap_or_default();
-    let out = tokio::process::Command::new("docker")
-        .arg("-H")
+    // Stack variables go through an env file so they can't override PATH, LD_PRELOAD etc.
+    let env_file = d.join("stack.env");
+    super::gitops::write_env_file(&env_file, &st["Env"])?;
+    let mut cmd = tokio::process::Command::new("docker");
+    cmd.arg("-H")
         .arg(format!("unix://{socket}"))
         .arg("compose")
         .arg("-p")
         .arg(name)
         .arg("--project-directory")
         .arg(&d)
+        .arg("--env-file")
+        .arg(&env_file)
         .args(compose_files(st).flat_map(|f| ["-f".into(), d.join(f)]))
-        .args(args)
-        .envs(env_pairs(&st["Env"]))
-        .output()
-        .await
-        .map_err(|e| internal(format!("docker compose: {e}")))?;
-    if !out.status.success() {
-        return Err(err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to deploy a stack",
-            String::from_utf8_lossy(&out.stderr).trim(),
-        ));
-    }
-    Ok(())
+        .args(args);
+    super::gitops::run(
+        cmd,
+        "Failed to deploy a stack",
+        super::gitops::DEPLOY_TIMEOUT,
+    )
+    .await
+    .map(drop)
 }
 
 fn set_status(st: &mut Value, status: i64) {

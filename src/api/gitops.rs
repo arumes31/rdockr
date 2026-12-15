@@ -15,8 +15,18 @@ use axum::{
 use base64::{Engine, engine::general_purpose};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Component, Path as FsPath, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 use tokio::process::Command;
+
+pub const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEPLOY_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// One async lock per stack id so concurrent redeploys don't race on the project directory.
+static LOCKS: LazyLock<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Default::default);
 
 pub const BUCKET: &str = "stacks";
 /// Git passwords, keyed by stack id, kept out of the `stacks` objects other modules return.
@@ -121,7 +131,9 @@ fn git_cmd(git: &Value) -> ApiResult<(Command, &str)> {
         ));
     }
     let mut cmd = Command::new("git");
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
+        .env("GIT_HTTP_LOW_SPEED_TIME", "60");
     let a = &git["Authentication"];
     if a.is_object() && !a["Password"].as_str().unwrap_or("").is_empty() {
         // Passed via the environment so the credentials stay out of argv and .git/config.
@@ -154,19 +166,29 @@ pub async fn clone(git: &Value, dest: &FsPath) -> ApiResult<String> {
         cmd.args(["--branch", branch]);
     }
     cmd.arg("--").arg(url).arg(dest);
-    run(cmd, "Unable to clone git repository").await?;
+    run(cmd, "Unable to clone git repository", GIT_TIMEOUT).await?;
     let mut rev = Command::new("git");
     rev.arg("-C").arg(dest).args(["rev-parse", "HEAD"]);
-    Ok(run(rev, "Unable to read the repository commit")
-        .await?
-        .trim()
-        .to_string())
+    Ok(
+        run(rev, "Unable to read the repository commit", GIT_TIMEOUT)
+            .await?
+            .trim()
+            .to_string(),
+    )
 }
 
-async fn run(mut cmd: Command, what: &str) -> ApiResult<String> {
-    let out = cmd
-        .output()
+/// Runs `cmd` to completion, killing it after `limit`.
+pub(super) async fn run(mut cmd: Command, what: &str, limit: Duration) -> ApiResult<String> {
+    cmd.kill_on_drop(true);
+    let out = tokio::time::timeout(limit, cmd.output())
         .await
+        .map_err(|_| {
+            err(
+                StatusCode::GATEWAY_TIMEOUT,
+                what,
+                &format!("timed out after {}s", limit.as_secs()),
+            )
+        })?
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, what, &e.to_string()))?;
     if !out.status.success() {
         return Err(err(
@@ -195,19 +217,7 @@ async fn deploy(stack: &Value, endpoint: &Value, pull: bool) -> ApiResult<()> {
     // Stack variables go through an env file (`stack.env`), so they feed compose
     // interpolation without overriding DOCKER_HOST, PATH or the like for the process.
     let env_file = dir.join("stack.env");
-    let env: String = stack["Env"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|p| {
-            Some(format!(
-                "{}={}\n",
-                p["name"].as_str()?,
-                p["value"].as_str().unwrap_or("")
-            ))
-        })
-        .collect();
-    std::fs::write(&env_file, env).map_err(internal)?;
+    write_env_file(&env_file, &stack["Env"])?;
     cmd.current_dir(&dir)
         .args(["compose", "-p", stack["Name"].as_str().unwrap_or("")])
         .arg("--env-file")
@@ -221,7 +231,28 @@ async fn deploy(stack: &Value, endpoint: &Value, pull: bool) -> ApiResult<()> {
     if pull {
         cmd.args(["--pull", "always"]);
     }
-    run(cmd, "Failed to deploy a stack").await.map(drop)
+    run(cmd, "Failed to deploy a stack", DEPLOY_TIMEOUT)
+        .await
+        .map(drop)
+}
+
+/// Writes the stack `Env` as a compose env file; rejects entries that would break its lines.
+pub(super) fn write_env_file(path: &FsPath, env: &Value) -> ApiResult<()> {
+    let mut out = String::new();
+    for p in env.as_array().into_iter().flatten() {
+        let Some(name) = p["name"].as_str() else {
+            continue;
+        };
+        let value = p["value"].as_str().unwrap_or("");
+        if name.is_empty() || name.contains(['=', '\n', '\r']) || value.contains(['\n', '\r']) {
+            return Err(bad_request(&format!(
+                "Invalid environment variable '{}'",
+                name.escape_debug()
+            )));
+        }
+        out.push_str(&format!("{name}={value}\n"));
+    }
+    std::fs::write(path, out).map_err(internal)
 }
 
 fn check_files(entry: &str, extra: &Value) -> ApiResult<()> {
@@ -355,49 +386,60 @@ async fn redeploy(
 ) -> ApiResult<Json<Value>> {
     require_admin(&c)?;
     let stack_not_found = || not_found("Unable to find a stack with this identifier");
-    let mut stack = load_with_secret(&s.db.lock().unwrap(), id)?.ok_or_else(stack_not_found)?;
+    let stack = load_with_secret(&s.db.lock().unwrap(), id)?.ok_or_else(stack_not_found)?;
     if !stack["GitConfig"].is_object() {
         return Err(bad_request("Stack is not created from git"));
     }
-    if let Some(r) = p["RepositoryReferenceName"]
-        .as_str()
-        .filter(|r| !r.is_empty())
-    {
-        stack["GitConfig"]["ReferenceName"] = r.into();
-    }
-    if p["RepositoryAuthentication"] == true {
-        let old = stack["GitConfig"]["Authentication"]["Password"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
-        let pw = p["RepositoryPassword"]
-            .as_str()
-            .filter(|p| !p.is_empty())
-            .unwrap_or(&old)
-            .to_string();
-        stack["GitConfig"]["Authentication"] = json!({
-            "Username": p["RepositoryUsername"].as_str().unwrap_or(""), "Password": pw, "AuthorizationType": 0,
-        });
-    } else if p.get("RepositoryAuthentication").is_some() {
-        stack["GitConfig"]["Authentication"] = Value::Null;
-    }
-    if p["Env"].is_array() {
-        stack["Env"] = p["Env"].clone();
-    }
     let pull = p["PullImage"] == true || p["RepullImageAndRedeploy"] == true;
-    refresh(&s, stack, &c.username, pull, false).await.map(Json)
+    let apply = move |stack: &mut Value| {
+        if let Some(r) = p["RepositoryReferenceName"]
+            .as_str()
+            .filter(|r| !r.is_empty())
+        {
+            stack["GitConfig"]["ReferenceName"] = r.into();
+        }
+        if p["RepositoryAuthentication"] == true {
+            let old = stack["GitConfig"]["Authentication"]["Password"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            let pw = p["RepositoryPassword"]
+                .as_str()
+                .filter(|p| !p.is_empty())
+                .unwrap_or(&old)
+                .to_string();
+            stack["GitConfig"]["Authentication"] = json!({
+                "Username": p["RepositoryUsername"].as_str().unwrap_or(""), "Password": pw, "AuthorizationType": 0,
+            });
+        } else if p.get("RepositoryAuthentication").is_some() {
+            stack["GitConfig"]["Authentication"] = Value::Null;
+        }
+        if p["Env"].is_array() {
+            stack["Env"] = p["Env"].clone();
+        }
+    };
+    refresh(&s, id, &c.username, pull, false, apply)
+        .await
+        .map(Json)
 }
 
 /// Clones the stack's repository again and redeploys it. With `only_if_changed` (auto update
 /// without ForceUpdate) nothing happens when the commit still equals `ConfigHash`.
+/// `apply` carries the caller's edits; it runs on the loaded stack and again on the copy reloaded
+/// before saving, so edits made meanwhile by others survive.
 async fn refresh(
     s: &AppState,
-    mut stack: Value,
+    id: i64,
     user: &str,
     pull: bool,
     only_if_changed: bool,
+    apply: impl Fn(&mut Value),
 ) -> ApiResult<Value> {
-    let id = stack["Id"].as_i64().unwrap_or(0);
+    let lock = LOCKS.lock().unwrap().entry(id).or_default().clone();
+    let _guard = lock.lock().await;
+    let gone = || not_found("Unable to find a stack with this identifier");
+    let mut stack = load_with_secret(&s.db.lock().unwrap(), id)?.ok_or_else(gone)?;
+    apply(&mut stack);
     let endpoint = endpoints::load(s, stack["EndpointId"].as_i64().unwrap_or(0))?;
     let dir = project_dir(id);
     let tmp = dir.with_extension(format!("clone-{}", uuid::Uuid::new_v4().simple()));
@@ -417,10 +459,15 @@ async fn refresh(
     stack["ProjectPath"] = dir.to_string_lossy().into();
     stack["GitConfig"]["ConfigHash"] = hash.into();
     deploy(&stack, &endpoint, pull).await?;
-    stack["UpdateDate"] = now_secs().into();
-    stack["UpdatedBy"] = user.into();
-    save(&s.db.lock().unwrap(), id, &stack)?;
-    Ok(public(stack))
+    let conn = s.db.lock().unwrap();
+    let mut fresh = load_with_secret(&conn, id)?.ok_or_else(gone)?;
+    apply(&mut fresh);
+    fresh["ProjectPath"] = stack["ProjectPath"].take();
+    fresh["GitConfig"]["ConfigHash"] = stack["GitConfig"]["ConfigHash"].take();
+    fresh["UpdateDate"] = now_secs().into();
+    fresh["UpdatedBy"] = user.into();
+    save(&conn, id, &fresh)?;
+    Ok(public(fresh))
 }
 
 fn webhook_of(p: &Value) -> Option<&str> {
@@ -495,7 +542,7 @@ async fn update_git(
         // New credentials are checked against the remote before they are kept.
         let (mut cmd, url) = git_cmd(g)?;
         cmd.args(["ls-remote", "--"]).arg(url);
-        run(cmd, "Unable to fetch git repository").await?;
+        run(cmd, "Unable to fetch git repository", GIT_TIMEOUT).await?;
     } else {
         g["Authentication"] = Value::Null;
     }
@@ -546,11 +593,10 @@ async fn webhook(State(s): State<AppState>, Path(w): Path<String>) -> ApiResult<
             "stack author user is missing",
         ));
     }
-    let full = load_with_secret(&s.db.lock().unwrap(), id)?.unwrap_or(stack);
-    let au = &full["AutoUpdate"];
+    let au = &stack["AutoUpdate"];
     let (pull, force) = (au["ForcePullImage"] == true, au["ForceUpdate"] == true);
     tokio::spawn(async move {
-        if let Err(e) = refresh(&s, full, &author, pull, !force).await {
+        if let Err(e) = refresh(&s, id, &author, pull, !force, |_| {}).await {
             eprintln!("webhook failed to redeploy stack {id}: {}", e.details);
         }
     });
@@ -561,6 +607,23 @@ async fn webhook(State(s): State<AppState>, Path(w): Path<String>) -> ApiResult<
 mod tests {
     use super::*;
     use crate::api::testutil::*;
+
+    #[test]
+    fn env_file_rejects_line_breaks() {
+        let f = std::env::temp_dir().join(format!("rdockr-env-{}", uuid::Uuid::new_v4()));
+        let ok = json!([{"name": "A", "value": "x=y"}]);
+        write_env_file(&f, &ok).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "A=x=y\n");
+        for bad in [
+            json!([{"name": "A", "value": "x\nB=1"}]),
+            json!([{"name": "A", "value": "x\r"}]),
+            json!([{"name": "A=B", "value": ""}]),
+            json!([{"name": "A\nB", "value": ""}]),
+        ] {
+            assert!(write_env_file(&f, &bad).is_err(), "{bad}");
+        }
+        let _ = std::fs::remove_file(&f);
+    }
 
     #[test]
     fn helpers() {

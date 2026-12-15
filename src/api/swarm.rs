@@ -43,8 +43,14 @@ pub fn normalize_name(name: &str) -> Option<String> {
 }
 
 /// Env var names go to the docker CLI as process env, so reject anything odd.
+/// Names are also checked against those that would steer the docker CLI process itself,
+/// since `docker stack deploy` has no --env-file and gets them as process env.
 fn valid_env_name(n: &str) -> bool {
     !n.is_empty()
+        && n != "PATH"
+        && !["DOCKER_", "COMPOSE_", "LD_"]
+            .iter()
+            .any(|p| n.starts_with(p))
         && !n.starts_with(|c: char| c.is_ascii_digit())
         && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
@@ -187,12 +193,16 @@ async fn stack_deploy(
     name: &str,
     env: &[(String, String)],
 ) -> Result<(), String> {
-    let out = tokio::process::Command::new("docker")
+    let limit = super::gitops::DEPLOY_TIMEOUT;
+    let run = tokio::process::Command::new("docker")
         .args(["--host", &format!("unix://{socket}"), "stack", "deploy"])
         .args(["--with-registry-auth", "--compose-file", file, name])
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .output()
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(limit, run)
         .await
+        .map_err(|_| format!("docker stack deploy timed out after {}s", limit.as_secs()))?
         .map_err(|e| format!("unable to run the docker CLI: {e}"))?;
     if out.status.success() {
         Ok(())
@@ -342,6 +352,15 @@ mod tests {
         assert_eq!(normalize_name("-x"), None);
         assert_eq!(normalize_name("  "), None);
         assert!(valid_env_name("A_1") && !valid_env_name("1A") && !valid_env_name("A=B"));
+        for n in [
+            "PATH",
+            "LD_PRELOAD",
+            "DOCKER_HOST",
+            "DOCKER_CONFIG",
+            "COMPOSE_FILE",
+        ] {
+            assert!(!valid_env_name(n), "{n}");
+        }
     }
 
     #[tokio::test]

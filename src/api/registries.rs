@@ -162,12 +162,18 @@ async fn remove(
     }
 }
 
-/// shortcut: no per-user registry access check; fine while the Docker proxy is admin-only,
-/// must check registry access once RBAC opens the proxy to standard users.
+/// Registry credentials are only injected for admins: non-admins may pull through the proxy
+/// and there is no per-user registry access, so a `registryId` from them is refused (403).
 /// On image pull (`images/create`) and push, the frontend sends
 /// `X-Registry-Auth: base64({"registryId": N})`; this replaces it with the registry's
 /// credentials. `{}` drops the header; a header without `registryId` passes unchanged.
-pub fn decorate_auth(s: &AppState, method: &str, path: &str, h: &mut HeaderMap) -> ApiResult<()> {
+pub fn decorate_auth(
+    s: &AppState,
+    c: &Claims,
+    method: &str,
+    path: &str,
+    h: &mut HeaderMap,
+) -> ApiResult<()> {
     let path = path.trim_start_matches('/');
     // The frontend may prefix a Docker API version (`v1.41/images/create`).
     let path = match path.split_once('/') {
@@ -197,6 +203,9 @@ pub fn decorate_auth(s: &AppState, method: &str, path: &str, h: &mut HeaderMap) 
     let Some(id) = v.get("registryId").and_then(Value::as_i64) else {
         return Ok(());
     };
+    if id != 0 {
+        require_admin(c)?;
+    }
     let auth = if id == 0 {
         json!({"username": "", "password": "", "serveraddress": "docker.io"})
     } else {
@@ -245,13 +254,14 @@ mod tests {
         assert!(!l.to_string().contains("secret"));
 
         let s = state(None);
+        let admin = claims(&jwt);
         let mut reg =
             json!({"Name":"r","URL":"reg.example.com","Username":"u","Password":"secret"});
         db::insert(&s.db.lock().unwrap(), BUCKET, &mut reg).unwrap();
         let mut h = HeaderMap::new();
         let hdr = general_purpose::STANDARD.encode(r#"{"registryId":1}"#);
         h.insert("x-registry-auth", hdr.parse().unwrap());
-        decorate_auth(&s, "POST", "/v1.41/images/create", &mut h).unwrap();
+        decorate_auth(&s, &admin, "POST", "/v1.41/images/create", &mut h).unwrap();
         let out: Value = serde_json::from_slice(
             &general_purpose::URL_SAFE
                 .decode(h["x-registry-auth"].as_bytes())
@@ -266,11 +276,17 @@ mod tests {
             "x-registry-auth",
             general_purpose::STANDARD.encode("{}").parse().unwrap(),
         );
-        decorate_auth(&s, "POST", "images/create", &mut h).unwrap();
+        decorate_auth(&s, &admin, "POST", "images/create", &mut h).unwrap();
         assert!(h.get("x-registry-auth").is_none());
         // Other paths are left alone.
         h.insert("x-registry-auth", "garbage".parse().unwrap());
-        decorate_auth(&s, "GET", "containers/json", &mut h).unwrap();
+        decorate_auth(&s, &admin, "GET", "containers/json", &mut h).unwrap();
         assert_eq!(h["x-registry-auth"], "garbage");
+        // A standard user cannot have stored credentials sent to the registry it names.
+        let user = Claims { role: 2, ..admin };
+        h.insert("x-registry-auth", hdr.parse().unwrap());
+        let e = decorate_auth(&s, &user, "POST", "images/create", &mut h).unwrap_err();
+        assert_eq!(e.status, StatusCode::FORBIDDEN);
+        assert_eq!(h["x-registry-auth"], hdr.as_str());
     }
 }
