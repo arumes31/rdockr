@@ -443,8 +443,9 @@ mod tests {
         let k = hex(&Md5::digest("edge-1"));
         let c = Aes256Gcm::new_from_slice(k.as_bytes()).unwrap();
         let (n, ct) = raw.split_at(12);
-        assert_eq!(c.decrypt(n.into(), ct).unwrap(), b"u:p");
-        assert!(c.decrypt(n.into(), &raw[..raw.len() - 1][12..]).is_err());
+        let n = &aes_gcm::Nonce::try_from(n).unwrap();
+        assert_eq!(c.decrypt(n, ct).unwrap(), b"u:p");
+        assert!(c.decrypt(n, &raw[..raw.len() - 1][12..]).is_err());
     }
 
     #[test]
