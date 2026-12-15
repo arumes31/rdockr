@@ -225,6 +225,8 @@ fn target(cmd: &mut Command, endpoint: &Value) {
 
 /// A new stack must not take over a compose project that already has containers: a failed
 /// first deploy runs `down` on the project, which would remove them.
+/// shortcut: not held through the deploy, so two environments on the same engine creating the
+/// same name at the same moment can still collide; lock on engine+name if that ever matters.
 pub(super) async fn ensure_new_project(endpoint: &Value, name: &str) -> ApiResult<()> {
     let mut cmd = Command::new("docker");
     target(&mut cmd, endpoint);
@@ -461,12 +463,19 @@ async fn create(
         Ok(()) => deploy(&stack, &endpoint, false).await,
         Err(e) => Err(internal(e)),
     };
-    if res.is_err() {
-        // Best effort: don't leave the containers of a half-done deploy behind.
-        let _ = compose(&stack, &endpoint, &["down", "--remove-orphans"]).await;
-    }
+    // Don't leave the containers of a half-done deploy behind. If that fails too, keep the
+    // stack (inactive) so they can still be removed through it.
+    let removed = res.is_ok()
+        || compose(&stack, &endpoint, &["down", "--remove-orphans"])
+            .await
+            .is_ok();
     let conn = s.db.lock().unwrap();
     if let Err(e) = res {
+        if !removed {
+            stack["Status"] = 2.into();
+            save(&conn, id, &stack)?;
+            return Err(e);
+        }
         // A stack that fails to deploy is not kept.
         db::delete(&conn, BUCKET, id)?;
         db::delete(&conn, CREDENTIALS, id)?;

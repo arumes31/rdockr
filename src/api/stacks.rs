@@ -332,8 +332,15 @@ async fn create(
     .await;
     if let Err(e) = deployed {
         // A stack that failed its first deploy is not kept, nor are the containers it made.
-        if d.join(ENTRY).exists() {
-            let _ = compose(&s, &st, &["down", "--remove-orphans"]).await;
+        let removed = !d.join(ENTRY).exists()
+            || compose(&s, &st, &["down", "--remove-orphans"])
+                .await
+                .is_ok();
+        if !removed {
+            // Keep it, inactive, so its containers can still be removed through the stack.
+            st["Status"] = INACTIVE.into();
+            save(&s, &st)?;
+            return Err(e);
         }
         let _ = std::fs::remove_dir_all(&d);
         db::delete(&s.db.lock().unwrap(), BUCKET, id)?;
