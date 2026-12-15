@@ -22,7 +22,9 @@ use std::time::Duration;
 use tokio::process::Command;
 
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(120);
-pub const DEPLOY_TIMEOUT: Duration = Duration::from_secs(600);
+// shortcut: one fixed cap; 1000 containers took ~15 min on Docker Desktop. Make it a setting if
+// bigger stacks need more.
+pub const DEPLOY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// One async lock per stack id so concurrent redeploys don't race on the project directory.
 static LOCKS: LazyLock<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> =
@@ -418,6 +420,10 @@ async fn create(
         Ok(()) => deploy(&stack, &endpoint, false).await,
         Err(e) => Err(internal(e)),
     };
+    if res.is_err() {
+        // Best effort: don't leave the containers of a half-done deploy behind.
+        let _ = super::stacks::compose(&s, &stack, &["down", "--remove-orphans"]).await;
+    }
     let conn = s.db.lock().unwrap();
     if let Err(e) = res {
         // A stack that fails to deploy is not kept.

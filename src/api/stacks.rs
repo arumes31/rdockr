@@ -133,7 +133,7 @@ fn compose_files(st: &Value) -> impl Iterator<Item = &str> {
 }
 
 /// Runs `docker compose <args>` for this stack against its environment's engine.
-async fn compose(s: &AppState, st: &Value, args: &[&str]) -> ApiResult<()> {
+pub(super) async fn compose(s: &AppState, st: &Value, args: &[&str]) -> ApiResult<()> {
     let socket = socket_of(&endpoints::load(s, st["EndpointId"].as_i64().unwrap_or(0))?)?;
     let d = dir(st["Id"].as_i64().unwrap_or_default());
     let name = st["Name"].as_str().unwrap_or_default();
@@ -331,7 +331,10 @@ async fn create(
     }
     .await;
     if let Err(e) = deployed {
-        // A stack that failed its first deploy is not kept.
+        // A stack that failed its first deploy is not kept, nor are the containers it made.
+        if d.join(ENTRY).exists() {
+            let _ = compose(&s, &st, &["down", "--remove-orphans"]).await;
+        }
         let _ = std::fs::remove_dir_all(&d);
         db::delete(&s.db.lock().unwrap(), BUCKET, id)?;
         return Err(e);
