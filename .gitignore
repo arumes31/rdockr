@@ -1,0 +1,8 @@
+target/
+graphify-out/
+*.db
+.claude/
+data/
+.env
+node_modules/
+.github/assets/video/

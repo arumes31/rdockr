@@ -1,0 +1,5 @@
+{
+  "description": "Self-hosted web UI and API for Docker, Docker Swarm and Kubernetes, written in Rust. Containers, stacks with GitOps, Edge agents over a reverse tunnel, RBAC, LDAP/OAuth, registries, templates, backups and a browser console. One small container.",
+  "homepage": "",
+  "topics": ["docker", "docker-swarm", "kubernetes", "container-management", "self-hosted", "rust", "axum", "gitops", "devops", "web-ui", "homelab"]
+}

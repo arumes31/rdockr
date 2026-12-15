@@ -1,0 +1,25 @@
+services:
+  rdockr:
+    image: ghcr.io/arumes31/rdockr:latest
+    container_name: rdockr
+    ports:
+      - "9000:9000"   # web UI and API
+      - "8000:8000"   # Edge agent tunnel; drop it if you use no Edge agents
+    volumes:
+      - rdockr-data:/data                            # database, TLS files, stack files
+      - /var/run/docker.sock:/var/run/docker.sock    # manage the local Docker engine
+    group_add:
+      - "${DOCKER_GID:-0}"   # group of docker.sock, so the non-root user can use it
+    env_file:
+      - path: .env
+        required: false      # start even without a .env file
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/api/status"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  rdockr-data:

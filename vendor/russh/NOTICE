@@ -1,0 +1,3 @@
+This directory is a modified copy of the russh crate 0.66.1
+(https://github.com/warp-tech/russh), licensed under the Apache License 2.0 (see LICENSE).
+rdockr patches it so its SSH server can carry the Edge reverse tunnel.

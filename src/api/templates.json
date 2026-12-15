@@ -1,0 +1,15 @@
+{
+  "version": "3",
+  "templates": [
+    {"id": 1, "type": 1, "title": "Nginx", "name": "nginx", "description": "Web server and reverse proxy.", "categories": ["webserver"], "platform": "linux", "image": "nginx:latest", "ports": ["80/tcp", "443/tcp"], "volumes": [{"container": "/usr/share/nginx/html"}]},
+    {"id": 2, "type": 1, "title": "PostgreSQL", "name": "postgres", "description": "Relational SQL database.", "categories": ["database"], "platform": "linux", "image": "postgres:17", "ports": ["5432/tcp"], "env": [{"name": "POSTGRES_PASSWORD", "label": "Superuser password"}], "volumes": [{"container": "/var/lib/postgresql/data"}]},
+    {"id": 3, "type": 1, "title": "Redis", "name": "redis", "description": "In-memory key-value store and cache.", "categories": ["database"], "platform": "linux", "image": "redis:7", "ports": ["6379/tcp"], "volumes": [{"container": "/data"}]},
+    {"id": 4, "type": 1, "title": "MariaDB", "name": "mariadb", "description": "MySQL-compatible relational database.", "categories": ["database"], "platform": "linux", "image": "mariadb:11", "ports": ["3306/tcp"], "env": [{"name": "MARIADB_ROOT_PASSWORD", "label": "Root password"}], "volumes": [{"container": "/var/lib/mysql"}]},
+    {"id": 5, "type": 1, "title": "Grafana", "name": "grafana", "description": "Dashboards for metrics and logs.", "categories": ["monitoring"], "platform": "linux", "image": "grafana/grafana:latest", "ports": ["3000/tcp"], "volumes": [{"container": "/var/lib/grafana"}]},
+    {"id": 6, "type": 1, "title": "Prometheus", "name": "prometheus", "description": "Metrics collection and time-series database.", "categories": ["monitoring"], "platform": "linux", "image": "prom/prometheus:latest", "ports": ["9090/tcp"], "volumes": [{"container": "/prometheus"}]},
+    {"id": 7, "type": 1, "title": "Uptime Kuma", "name": "uptime-kuma", "description": "Self-hosted uptime monitor with status pages.", "categories": ["monitoring"], "platform": "linux", "image": "louislam/uptime-kuma:1", "ports": ["3001/tcp"], "volumes": [{"container": "/app/data"}]},
+    {"id": 8, "type": 1, "title": "Gitea", "name": "gitea", "description": "Lightweight self-hosted Git service.", "categories": ["development"], "platform": "linux", "image": "gitea/gitea:latest", "ports": ["3000/tcp", "22/tcp"], "volumes": [{"container": "/data"}]},
+    {"id": 9, "type": 1, "title": "Vaultwarden", "name": "vaultwarden", "description": "Password manager server compatible with Bitwarden clients.", "categories": ["security"], "platform": "linux", "image": "vaultwarden/server:latest", "ports": ["80/tcp"], "volumes": [{"container": "/data"}]},
+    {"id": 10, "type": 1, "title": "Nextcloud", "name": "nextcloud", "description": "File sync, sharing and collaboration.", "categories": ["productivity"], "platform": "linux", "image": "nextcloud:latest", "ports": ["80/tcp"], "volumes": [{"container": "/var/www/html"}]}
+  ]
+}

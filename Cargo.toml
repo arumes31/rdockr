@@ -1,0 +1,40 @@
+[package]
+name = "rdockr"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = { version = "0.8.9", features = ["multipart", "ws"] }
+base64 = "0.22"
+bcrypt = "0.19.3"
+flate2 = "1"
+futures-util = "0.3"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
+ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-aws-lc-rs"] }
+getrandom = "0.3"
+md-5 = "0.10"
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
+aes-gcm = "0.10"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "form", "stream"] }
+russh = { version = "0.66.1", default-features = false, features = ["ring", "cipher-aes-gcm", "kex-ecdh", "key-ecdsa"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = "0.11"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tar = "0.4"
+tokio = { version = "1.54.2", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = "0.29"
+tower-http = { version = "0.7.1", features = ["fs"] }
+uuid = { version = "1.29.3", features = ["v4"] }
+
+[dev-dependencies]
+tower = { version = "0.5.3", features = ["util"] }
+
+[patch.crates-io]
+# Vendored with two small additions (marked "rdockr patch") needed by the chisel tunnel server.
+russh = { path = "vendor/russh" }

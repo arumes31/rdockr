@@ -1,0 +1,134 @@
+//! Activity log (`GET /api/rdockr/activity`, admin).
+//! Records logins, logouts and every mutating authenticated call: time, user, method, path
+//! (no query, no body) and status.
+use super::{ApiResult, Claims, now_secs, require_admin};
+use crate::{AppState, db};
+use axum::{
+    Extension, Json, Router,
+    extract::{Request, State},
+    http::Method,
+    middleware::Next,
+    response::Response,
+    routing::get,
+};
+use serde_json::{Value, json};
+
+pub const BUCKET: &str = "rdockr_activity";
+/// Entries kept; older ones are dropped as new ones arrive.
+const KEEP: i64 = 1000;
+
+pub fn routes() -> Router<AppState> {
+    Router::new().route("/api/rdockr/activity", get(list))
+}
+
+pub fn record(s: &AppState, username: &str, action: &str, path: &str, status: u16) {
+    let mut e = json!({ "Timestamp": now_secs(), "Username": username, "Action": action,
+        "Path": path, "Status": status });
+    let conn = s.db.lock().unwrap();
+    // Losing an audit line must not fail the request it describes.
+    if let Ok(id) = db::insert(&conn, BUCKET, &mut e) {
+        let _ = db::delete(&conn, BUCKET, id - KEEP);
+    }
+}
+
+/// Middleware inside `require_auth`: logs non-GET calls once they have an answer.
+pub async fn track(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    let m = req.method().clone();
+    if [Method::GET, Method::HEAD, Method::OPTIONS].contains(&m) {
+        return next.run(req).await;
+    }
+    let user = req.extensions().get::<Claims>().map(|c| c.username.clone());
+    let path = req.uri().path().to_string();
+    let res = next.run(req).await;
+    record(
+        &s,
+        &user.unwrap_or_default(),
+        m.as_str(),
+        &path,
+        res.status().as_u16(),
+    );
+    res
+}
+
+async fn list(
+    State(s): State<AppState>,
+    Extension(c): Extension<Claims>,
+) -> ApiResult<Json<Value>> {
+    require_admin(&c)?;
+    let mut v = db::list(&s.db.lock().unwrap(), BUCKET)?;
+    v.sort_by_key(|e| -e["Id"].as_i64().unwrap_or_default());
+    Ok(Json(v.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::api::testutil::*;
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn records_logins_and_writes() {
+        let (app, admin) = app_with_admin().await;
+        create_user(&app, &admin, "bob", 2).await;
+        let bt = login_as(&app, "bob", PW).await;
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/auth",
+            None,
+            json!({"username":"bob","password":"wrong-password"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+        call(&app, "GET", "/api/users", Some(&admin), json!({})).await;
+        call(&app, "POST", "/api/auth/logout", Some(&bt), json!({})).await;
+        assert_eq!(
+            call(
+                &app,
+                "GET",
+                "/api/rdockr/activity",
+                Some(&login_as(&app, "bob", PW).await),
+                json!({})
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let (st, log) = call(&app, "GET", "/api/rdockr/activity", Some(&admin), json!({})).await;
+        assert_eq!(st, StatusCode::OK);
+        let rows: Vec<String> = log
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                format!(
+                    "{} {} {} {}",
+                    e["Username"].as_str().unwrap(),
+                    e["Action"].as_str().unwrap(),
+                    e["Path"].as_str().unwrap(),
+                    e["Status"]
+                )
+            })
+            .collect();
+        // Newest first; GETs are not logged; no passwords anywhere.
+        assert!(
+            rows.contains(&"admin POST /api/users 200".to_string()),
+            "{rows:?}"
+        );
+        assert!(
+            rows.contains(&"bob login /api/auth 200".to_string()),
+            "{rows:?}"
+        );
+        assert!(
+            rows.contains(&"bob login failed /api/auth 422".to_string()),
+            "{rows:?}"
+        );
+        assert!(
+            rows.contains(&"bob logout /api/auth/logout 204".to_string()),
+            "{rows:?}"
+        );
+        assert!(!rows.iter().any(|r| r.contains("GET")), "{rows:?}");
+        assert!(!log.to_string().contains("wrong-password") && !log.to_string().contains(PW));
+        assert!(log[0]["Id"].as_i64() > log[1]["Id"].as_i64());
+    }
+}

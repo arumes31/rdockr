@@ -1,0 +1,202 @@
+use axum::{
+    body::Body,
+    http::{Request, Response, StatusCode},
+};
+use hyper_util::rt::TokioIo;
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Forwards one request to the Docker engine on a Unix socket and streams the answer back.
+/// `path_and_query` is the Docker API path, e.g. `/containers/json?all=1`.
+pub async fn forward(socket: &str, path_and_query: &str, req: Request<Body>) -> Response<Body> {
+    try_forward(socket, path_and_query, req)
+        .await
+        .unwrap_or_else(|e| {
+            let body = serde_json::json!({ "message": format!("docker proxy: {e}") }).to_string();
+            Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .body(Body::from(body))
+                .unwrap()
+        })
+}
+
+async fn try_forward(
+    socket: &str,
+    path_and_query: &str,
+    mut req: Request<Body>,
+) -> Result<Response<Body>, BoxError> {
+    let stream = tokio::net::UnixStream::connect(socket).await?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    tokio::spawn(conn);
+    *req.uri_mut() = path_and_query.parse()?;
+    let h = req.headers_mut();
+    h.insert("host", "docker".parse()?);
+    h.remove("connection");
+    // rdockr's token must never reach the engine.
+    h.remove("authorization");
+    h.remove("cookie");
+    Ok(sender.send_request(req).await?.map(Body::new))
+}
+
+/// Hijacked engine connection (exec start / attach): raw bytes both ways.
+pub type Hijacked = TokioIo<hyper::upgrade::Upgraded>;
+
+/// Sends `POST path` with `Upgrade: tcp` and returns the raw stream once the engine answers 101.
+pub async fn hijack(socket: &str, path: &str, body: String) -> Result<Hijacked, BoxError> {
+    let stream = tokio::net::UnixStream::connect(socket).await?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    tokio::spawn(conn.with_upgrades());
+    let req = Request::post(path)
+        .header("host", "docker")
+        .header("connection", "Upgrade")
+        .header("upgrade", "tcp")
+        .header("content-type", "application/json")
+        .body(Body::from(body))?;
+    let res = sender.send_request(req).await?;
+    if res.status() != StatusCode::SWITCHING_PROTOCOLS {
+        let status = res.status();
+        let b = http_body_util::BodyExt::collect(res.into_body())
+            .await?
+            .to_bytes();
+        return Err(format!("engine answered {status}: {}", String::from_utf8_lossy(&b)).into());
+    }
+    Ok(TokioIo::new(hyper::upgrade::on(res).await?))
+}
+
+/// Forwards one request to a remote Docker engine (`tcp://` URL, optionally TLS) and streams
+/// the answer back. `tls` is the environment's stored `TLSConfig`.
+pub async fn forward_tcp(
+    url: &str,
+    tls: &serde_json::Value,
+    path_and_query: &str,
+    req: Request<Body>,
+) -> Response<Body> {
+    try_forward_tcp(url, tls, path_and_query, req)
+        .await
+        .unwrap_or_else(|e| {
+            let body = serde_json::json!({ "message": format!("docker proxy: {e}") }).to_string();
+            Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .body(Body::from(body))
+                .unwrap()
+        })
+}
+
+/// The HTTP(S) client for a remote engine, built from the environment's TLS settings.
+pub fn tcp_client(tls: &serde_json::Value) -> Result<reqwest::Client, BoxError> {
+    // Long pulls and log streams must not be cut, so no overall timeout.
+    let mut b = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10));
+    if tls["TLS"] == true {
+        if tls["TLSSkipVerify"] == true {
+            b = b.danger_accept_invalid_certs(true);
+        } else if let Some(ca) = tls["TLSCACert"].as_str().filter(|p| !p.is_empty()) {
+            b = b.add_root_certificate(reqwest::Certificate::from_pem(&std::fs::read(ca)?)?);
+        }
+        if let (Some(c), Some(k)) = (tls["TLSCert"].as_str(), tls["TLSKey"].as_str())
+            && !c.is_empty()
+            && !k.is_empty()
+        {
+            let mut pem = std::fs::read(c)?;
+            pem.push(b'\n');
+            pem.extend(std::fs::read(k)?);
+            b = b.identity(reqwest::Identity::from_pem(&pem)?);
+        }
+    }
+    Ok(b.build()?)
+}
+
+/// `tcp://host:port` as an http(s) base URL.
+pub fn tcp_base(url: &str, tls: bool) -> String {
+    let host = url.strip_prefix("tcp://").unwrap_or(url);
+    format!("{}://{host}", if tls { "https" } else { "http" })
+}
+
+async fn try_forward_tcp(
+    url: &str,
+    tls: &serde_json::Value,
+    path_and_query: &str,
+    req: Request<Body>,
+) -> Result<Response<Body>, BoxError> {
+    // shortcut: a client per request (re-reads the TLS files); cache per environment if it shows up in profiles.
+    let client = tcp_client(tls)?;
+    let (parts, body) = req.into_parts();
+    let mut headers = parts.headers;
+    for h in [
+        "host",
+        "connection",
+        "authorization",
+        "cookie",
+        "content-length",
+    ] {
+        headers.remove(h);
+    }
+    let target = format!("{}{path_and_query}", tcp_base(url, tls["TLS"] == true));
+    let res = client
+        .request(parts.method, target)
+        .headers(headers)
+        .body(reqwest::Body::wrap_stream(body.into_data_stream()))
+        .send()
+        .await?;
+    let mut out = Response::builder().status(res.status());
+    for (k, v) in res.headers() {
+        out = out.header(k, v);
+    }
+    Ok(out.body(Body::from_stream(res.bytes_stream()))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{body::Body, http::Request};
+
+    #[tokio::test]
+    async fn forward_tcp_streams_and_strips_auth() {
+        use axum::{http::HeaderMap, routing::post};
+        let echo = axum::Router::new().route(
+            "/v1/echo",
+            post(|h: HeaderMap, body: String| async move {
+                format!("{body}|auth={}", h.contains_key("authorization"))
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, echo).await.unwrap() });
+        let req = Request::post("/x")
+            .header("authorization", "Bearer secret")
+            .body(Body::from("hello"))
+            .unwrap();
+        let res = super::forward_tcp(
+            &format!("tcp://{addr}"),
+            &serde_json::json!({}),
+            "/v1/echo",
+            req,
+        )
+        .await;
+        assert_eq!(res.status(), 200);
+        let b = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&b[..], b"hello|auth=false");
+    }
+
+    /// Needs network and `git`: `cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn real_clone() {
+        let dir =
+            std::env::temp_dir().join(format!("rdockr-clone-{}", uuid::Uuid::new_v4().simple()));
+        let git = serde_json::json!({"URL": "https://github.com/docker/awesome-compose.git", "ReferenceName": "refs/heads/master"});
+        let hash = crate::api::gitops::clone(&git, &dir).await.unwrap();
+        assert_eq!(hash.len(), 40);
+        assert!(dir.join("README.md").is_file());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tcp_base_url() {
+        assert_eq!(
+            super::tcp_base("tcp://10.0.0.1:2376", true),
+            "https://10.0.0.1:2376"
+        );
+        assert_eq!(super::tcp_base("tcp://h:2375", false), "http://h:2375");
+    }
+}

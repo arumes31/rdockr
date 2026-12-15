@@ -1,0 +1,35 @@
+name: Bug report
+description: Something does not work as documented.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Steps to reproduce, what you expected and what you saw.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: rdockr version or image tag
+      placeholder: ghcr.io/arumes31/rdockr:0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: env
+    attributes:
+      label: Environment type
+      options: [Docker standalone, Docker Swarm, Kubernetes, Edge agent]
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host OS, architecture and Docker version
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Output of `docker logs rdockr`. Remove secrets first.
+      render: text

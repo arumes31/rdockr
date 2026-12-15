@@ -1,0 +1,10 @@
+target
+data
+.git
+.github
+.claude
+docs
+graphify-out
+*.db
+.env
+*.md

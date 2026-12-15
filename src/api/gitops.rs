@@ -1,0 +1,693 @@
+//! Git-backed compose stacks: `POST /api/stacks/create/standalone/repository` and
+//! `PUT /api/stacks/{id}/git/redeploy`. Clones with the `git` CLI (arguments, no shell) into
+//! `<data>/compose/<id>/` and deploys with `docker compose`. Stacks live in the
+//! shared `stacks` bucket; git credentials are stored but never returned.
+use super::{
+    ApiResult, Claims, bad_request, endpoints, err, internal, not_found, now_secs, require_admin,
+};
+use crate::{AppState, db};
+use axum::{
+    Extension, Json, Router,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    routing::{post, put},
+};
+use base64::{Engine, engine::general_purpose};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::path::{Component, Path as FsPath, PathBuf};
+use tokio::process::Command;
+
+pub const BUCKET: &str = "stacks";
+/// Git passwords, keyed by stack id, kept out of the `stacks` objects other modules return.
+pub const CREDENTIALS: &str = "stack_git_credentials";
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/stacks/create/standalone/repository", post(create))
+        .route("/api/stacks/{id}/git", post(update_git))
+        .route("/api/stacks/{id}/git/redeploy", put(redeploy))
+}
+
+/// Public: the webhook UUID is the credential.
+pub fn open_routes() -> Router<AppState> {
+    Router::new().route("/api/stacks/webhooks/{uuid}", post(webhook))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EndpointQuery {
+    endpoint_id: i64,
+}
+
+/// Stores the stack without its git password; the password goes to `CREDENTIALS`.
+fn save(conn: &db::Db, id: i64, stack: &Value) -> ApiResult<()> {
+    let pw = stack["GitConfig"]["Authentication"]["Password"]
+        .as_str()
+        .unwrap_or("");
+    if pw.is_empty() {
+        db::delete(conn, CREDENTIALS, id)?;
+    } else {
+        db::put(conn, CREDENTIALS, id, &json!({ "Password": pw }))?;
+    }
+    db::put(conn, BUCKET, id, &public(stack.clone()))?;
+    Ok(())
+}
+
+/// The stack with its git password filled back in.
+fn load_with_secret(conn: &db::Db, id: i64) -> ApiResult<Option<Value>> {
+    let Some(mut stack) = db::get(conn, BUCKET, id)? else {
+        return Ok(None);
+    };
+    // pointer_mut, not IndexMut: indexing would turn a missing GitConfig into an object.
+    if let (Some(a), Some(c)) = (
+        stack
+            .pointer_mut("/GitConfig/Authentication")
+            .and_then(Value::as_object_mut),
+        db::get(conn, CREDENTIALS, id)?,
+    ) {
+        a.insert("Password".into(), c["Password"].clone());
+    }
+    Ok(Some(stack))
+}
+
+/// The stack without git credentials.
+pub fn public(mut s: Value) -> Value {
+    if let Some(a) = s
+        .pointer_mut("/GitConfig/Authentication")
+        .and_then(Value::as_object_mut)
+    {
+        a.insert("Password".into(), "".into());
+    }
+    s
+}
+
+fn project_dir(id: i64) -> PathBuf {
+    super::data_dir().join("compose").join(id.to_string())
+}
+
+/// A path inside the repository: relative and without `..`.
+fn safe_relative(p: &str) -> bool {
+    !p.is_empty()
+        && FsPath::new(p)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
+/// `refs/heads/main` -> `main` for `git clone --branch`; empty means the default branch.
+fn branch_of(reference: &str) -> &str {
+    reference
+        .strip_prefix("refs/heads/")
+        .or_else(|| reference.strip_prefix("refs/tags/"))
+        .unwrap_or(reference)
+}
+
+/// Compose project names: lowercase letters, digits, `-` and `_`, starting with a letter or digit.
+fn valid_name(n: &str) -> bool {
+    n.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && n.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// A `git` command carrying the GitConfig's credentials and TLS setting, plus its checked URL.
+fn git_cmd(git: &Value) -> ApiResult<(Command, &str)> {
+    let url = git["URL"].as_str().unwrap_or("");
+    // Only http(s): no local paths, file:// or ext:: transports.
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(bad_request(
+            "Invalid repository URL. Must correspond to a valid http(s) URL",
+        ));
+    }
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    let a = &git["Authentication"];
+    if a.is_object() && !a["Password"].as_str().unwrap_or("").is_empty() {
+        // Passed via the environment so the credentials stay out of argv and .git/config.
+        // A token without a user name still needs one for basic auth.
+        let user = a["Username"]
+            .as_str()
+            .filter(|u| !u.is_empty())
+            .unwrap_or("token");
+        let token = general_purpose::STANDARD
+            .encode(format!("{user}:{}", a["Password"].as_str().unwrap_or("")));
+        cmd.env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+            .env(
+                "GIT_CONFIG_VALUE_0",
+                format!("Authorization: Basic {token}"),
+            );
+    }
+    if git["TLSSkipVerify"] == true {
+        cmd.env("GIT_SSL_NO_VERIFY", "1");
+    }
+    Ok((cmd, url))
+}
+
+/// Clones `git` (the stack's GitConfig) into `dest` and returns the checked-out commit.
+pub async fn clone(git: &Value, dest: &FsPath) -> ApiResult<String> {
+    let (mut cmd, url) = git_cmd(git)?;
+    cmd.args(["clone", "--depth", "1"]);
+    let branch = branch_of(git["ReferenceName"].as_str().unwrap_or(""));
+    if !branch.is_empty() {
+        cmd.args(["--branch", branch]);
+    }
+    cmd.arg("--").arg(url).arg(dest);
+    run(cmd, "Unable to clone git repository").await?;
+    let mut rev = Command::new("git");
+    rev.arg("-C").arg(dest).args(["rev-parse", "HEAD"]);
+    Ok(run(rev, "Unable to read the repository commit")
+        .await?
+        .trim()
+        .to_string())
+}
+
+async fn run(mut cmd: Command, what: &str) -> ApiResult<String> {
+    let out = cmd
+        .output()
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, what, &e.to_string()))?;
+    if !out.status.success() {
+        return Err(err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            what,
+            String::from_utf8_lossy(&out.stderr).trim(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Runs `docker compose up` for the stack against its environment.
+/// Kept as one function so it can be swapped for the shared stacks deployer.
+async fn deploy(stack: &Value, endpoint: &Value, pull: bool) -> ApiResult<()> {
+    let dir = PathBuf::from(stack["ProjectPath"].as_str().unwrap_or(""));
+    let mut cmd = Command::new("docker");
+    let url = endpoint["URL"].as_str().unwrap_or("");
+    cmd.env("DOCKER_HOST", url);
+    if url.starts_with("tcp://") && endpoint["TLSConfig"]["TLS"] == true {
+        let tls = endpoints::tls_dir(endpoint["Id"].as_i64().unwrap_or(0));
+        cmd.env("DOCKER_TLS", "1").env("DOCKER_CERT_PATH", tls);
+        if endpoint["TLSConfig"]["TLSSkipVerify"] != true {
+            cmd.env("DOCKER_TLS_VERIFY", "1");
+        }
+    }
+    // Stack variables go through an env file (`stack.env`), so they feed compose
+    // interpolation without overriding DOCKER_HOST, PATH or the like for the process.
+    let env_file = dir.join("stack.env");
+    let env: String = stack["Env"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            Some(format!(
+                "{}={}\n",
+                p["name"].as_str()?,
+                p["value"].as_str().unwrap_or("")
+            ))
+        })
+        .collect();
+    std::fs::write(&env_file, env).map_err(internal)?;
+    cmd.current_dir(&dir)
+        .args(["compose", "-p", stack["Name"].as_str().unwrap_or("")])
+        .arg("--env-file")
+        .arg(&env_file);
+    let files = std::iter::once(&stack["EntryPoint"])
+        .chain(stack["AdditionalFiles"].as_array().into_iter().flatten());
+    for f in files.filter_map(Value::as_str) {
+        cmd.arg("-f").arg(dir.join(f));
+    }
+    cmd.args(["up", "-d", "--remove-orphans"]);
+    if pull {
+        cmd.args(["--pull", "always"]);
+    }
+    run(cmd, "Failed to deploy a stack").await.map(drop)
+}
+
+fn check_files(entry: &str, extra: &Value) -> ApiResult<()> {
+    let all = std::iter::once(entry).chain(
+        extra
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str),
+    );
+    for f in all {
+        if !safe_relative(f) {
+            return Err(bad_request("Invalid compose file path"));
+        }
+    }
+    Ok(())
+}
+
+async fn create(
+    State(s): State<AppState>,
+    Extension(c): Extension<Claims>,
+    Query(q): Query<EndpointQuery>,
+    Json(p): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    // shortcut: admins only until stack access control lands with RBAC (Phase 3).
+    require_admin(&c)?;
+    let endpoint = endpoints::load(&s, q.endpoint_id)?;
+    let name = p["Name"].as_str().unwrap_or("").trim().to_string();
+    if !valid_name(&name) {
+        return Err(bad_request("Invalid stack name"));
+    }
+    let entry = p["ComposeFile"]
+        .as_str()
+        .filter(|f| !f.is_empty())
+        .unwrap_or("docker-compose.yml");
+    let extra = if p["AdditionalFiles"].is_array() {
+        p["AdditionalFiles"].clone()
+    } else {
+        json!([])
+    };
+    check_files(entry, &extra)?;
+    {
+        let conn = s.db.lock().unwrap();
+        if db::list(&conn, BUCKET)?
+            .iter()
+            .any(|x| x["Name"] == name.as_str() && x["EndpointId"] == q.endpoint_id)
+        {
+            return Err(err(
+                StatusCode::CONFLICT,
+                &format!("A stack with the normalized name '{name}' already exists"),
+                "A stack with this name already exists",
+            ));
+        }
+    }
+    if let Some(w) = webhook_of(&p)
+        && webhook_taken(&s, w, 0)?
+    {
+        return Err(err(
+            StatusCode::CONFLICT,
+            &format!("Webhook ID: {w} already exists"),
+            "Webhook ID already exists",
+        ));
+    }
+    let auth = p["RepositoryAuthentication"] == true;
+    let git = json!({
+        "URL": p["RepositoryURL"].as_str().unwrap_or(""),
+        "ReferenceName": p["RepositoryReferenceName"].as_str().unwrap_or(""),
+        "ConfigFilePath": entry,
+        "Authentication": if auth { json!({
+            "Username": p["RepositoryUsername"].as_str().unwrap_or(""),
+            "Password": p["RepositoryPassword"].as_str().unwrap_or(""),
+            "AuthorizationType": 0,
+        }) } else { Value::Null },
+        "ConfigHash": "",
+        "TLSSkipVerify": p["TLSSkipVerify"] == true,
+    });
+    let data = super::data_dir();
+    std::fs::create_dir_all(data.join("compose")).map_err(internal)?;
+    let tmp = data
+        .join("compose")
+        .join(format!(".clone-{}", uuid::Uuid::new_v4().simple()));
+    let hash = match clone(&git, &tmp).await {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
+    };
+    let mut stack = json!({
+        "Name": name, "Type": 2, "EndpointId": q.endpoint_id, "SwarmId": "", "EntryPoint": entry,
+        "Env": if p["Env"].is_array() { p["Env"].clone() } else { json!([]) },
+        "ResourceControl": null, "Status": 1, "ProjectPath": "", "CreationDate": now_secs(),
+        "CreatedBy": c.username, "UpdateDate": 0, "UpdatedBy": "", "AdditionalFiles": extra,
+        "AutoUpdate": p["AutoUpdate"].clone(), "Option": null, "GitConfig": git,
+        "FromAppTemplate": p["FromAppTemplate"] == true, "Namespace": "", "IsComposeFormat": false,
+    });
+    stack["GitConfig"]["ConfigHash"] = hash.into();
+    let id = {
+        let mut stored = public(stack.clone());
+        let conn = s.db.lock().unwrap();
+        let id = db::insert(&conn, BUCKET, &mut stored)?;
+        stack["Id"] = id.into();
+        id
+    };
+    let dir = project_dir(id);
+    let _ = std::fs::remove_dir_all(&dir);
+    let moved = std::fs::rename(&tmp, &dir);
+    stack["ProjectPath"] = dir.to_string_lossy().into();
+    let res = match moved {
+        Ok(()) => deploy(&stack, &endpoint, false).await,
+        Err(e) => Err(internal(e)),
+    };
+    let conn = s.db.lock().unwrap();
+    if let Err(e) = res {
+        // A stack that fails to deploy is not kept.
+        db::delete(&conn, BUCKET, id)?;
+        db::delete(&conn, CREDENTIALS, id)?;
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    save(&conn, id, &stack)?;
+    Ok(Json(public(stack)))
+}
+
+async fn redeploy(
+    State(s): State<AppState>,
+    Extension(c): Extension<Claims>,
+    Path(id): Path<i64>,
+    Json(p): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    require_admin(&c)?;
+    let stack_not_found = || not_found("Unable to find a stack with this identifier");
+    let mut stack = load_with_secret(&s.db.lock().unwrap(), id)?.ok_or_else(stack_not_found)?;
+    if !stack["GitConfig"].is_object() {
+        return Err(bad_request("Stack is not created from git"));
+    }
+    if let Some(r) = p["RepositoryReferenceName"]
+        .as_str()
+        .filter(|r| !r.is_empty())
+    {
+        stack["GitConfig"]["ReferenceName"] = r.into();
+    }
+    if p["RepositoryAuthentication"] == true {
+        let old = stack["GitConfig"]["Authentication"]["Password"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let pw = p["RepositoryPassword"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .unwrap_or(&old)
+            .to_string();
+        stack["GitConfig"]["Authentication"] = json!({
+            "Username": p["RepositoryUsername"].as_str().unwrap_or(""), "Password": pw, "AuthorizationType": 0,
+        });
+    } else if p.get("RepositoryAuthentication").is_some() {
+        stack["GitConfig"]["Authentication"] = Value::Null;
+    }
+    if p["Env"].is_array() {
+        stack["Env"] = p["Env"].clone();
+    }
+    let pull = p["PullImage"] == true || p["RepullImageAndRedeploy"] == true;
+    refresh(&s, stack, &c.username, pull, false).await.map(Json)
+}
+
+/// Clones the stack's repository again and redeploys it. With `only_if_changed` (auto update
+/// without ForceUpdate) nothing happens when the commit still equals `ConfigHash`.
+async fn refresh(
+    s: &AppState,
+    mut stack: Value,
+    user: &str,
+    pull: bool,
+    only_if_changed: bool,
+) -> ApiResult<Value> {
+    let id = stack["Id"].as_i64().unwrap_or(0);
+    let endpoint = endpoints::load(s, stack["EndpointId"].as_i64().unwrap_or(0))?;
+    let dir = project_dir(id);
+    let tmp = dir.with_extension(format!("clone-{}", uuid::Uuid::new_v4().simple()));
+    let hash = match clone(&stack["GitConfig"], &tmp).await {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
+    };
+    if only_if_changed && stack["GitConfig"]["ConfigHash"] == hash.as_str() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Ok(public(stack));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::rename(&tmp, &dir).map_err(internal)?;
+    stack["ProjectPath"] = dir.to_string_lossy().into();
+    stack["GitConfig"]["ConfigHash"] = hash.into();
+    deploy(&stack, &endpoint, pull).await?;
+    stack["UpdateDate"] = now_secs().into();
+    stack["UpdatedBy"] = user.into();
+    save(&s.db.lock().unwrap(), id, &stack)?;
+    Ok(public(stack))
+}
+
+fn webhook_of(p: &Value) -> Option<&str> {
+    p["AutoUpdate"]["Webhook"]
+        .as_str()
+        .filter(|w| !w.is_empty())
+}
+
+/// Whether another stack than `except` already uses webhook `w`.
+fn webhook_taken(s: &AppState, w: &str, except: i64) -> ApiResult<bool> {
+    let conn = s.db.lock().unwrap();
+    Ok(db::list(&conn, BUCKET)?
+        .iter()
+        .any(|x| x["Id"] != except && x["AutoUpdate"]["Webhook"] == w))
+}
+
+/// `POST /api/stacks/{id}/git`: stores new git and auto-update settings without redeploying.
+async fn update_git(
+    State(s): State<AppState>,
+    Extension(c): Extension<Claims>,
+    Path(id): Path<i64>,
+    Json(p): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    require_admin(&c)?;
+    let mut stack = load_with_secret(&s.db.lock().unwrap(), id)?
+        .ok_or_else(|| not_found("Unable to find a stack with this identifier"))?;
+    if !stack["GitConfig"].is_object() {
+        let m = "No Git config in the found stack";
+        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, m, m));
+    }
+    if let Some(w) = webhook_of(&p)
+        && webhook_taken(&s, w, id)?
+    {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "Webhook ID already exists",
+            "webhook ID already exists",
+        ));
+    }
+    let entry = p["ConfigFilePath"].as_str().filter(|f| !f.is_empty());
+    let extra = if p["AdditionalFiles"].is_array() {
+        p["AdditionalFiles"].clone()
+    } else {
+        stack["AdditionalFiles"].clone()
+    };
+    check_files(
+        entry.unwrap_or(stack["EntryPoint"].as_str().unwrap_or("docker-compose.yml")),
+        &extra,
+    )?;
+    let g = &mut stack["GitConfig"];
+    g["ReferenceName"] = p["RepositoryReferenceName"].as_str().unwrap_or("").into();
+    if let Some(f) = entry {
+        g["ConfigFilePath"] = f.into();
+    }
+    g["TLSSkipVerify"] = (p["TLSSkipVerify"] == true).into();
+    if let Some(u) = p["RepositoryURL"].as_str().filter(|u| !u.is_empty()) {
+        g["URL"] = u.into();
+    }
+    if p["RepositoryAuthentication"] == true {
+        let old = g["Authentication"]["Password"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let pw = p["RepositoryPassword"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .unwrap_or(&old)
+            .to_string();
+        g["Authentication"] = json!({
+            "Username": p["RepositoryUsername"].as_str().unwrap_or(""), "Password": pw, "AuthorizationType": 0,
+        });
+        // New credentials are checked against the remote before they are kept.
+        let (mut cmd, url) = git_cmd(g)?;
+        cmd.args(["ls-remote", "--"]).arg(url);
+        run(cmd, "Unable to fetch git repository").await?;
+    } else {
+        g["Authentication"] = Value::Null;
+    }
+    if let Some(f) = entry {
+        stack["EntryPoint"] = f.into();
+    }
+    stack["AdditionalFiles"] = extra;
+    stack["AutoUpdate"] = p["AutoUpdate"].clone();
+    stack["Env"] = p["Env"].clone();
+    if stack["Type"] == 1 {
+        stack["Option"] = json!({ "Prune": p["Prune"] == true });
+    }
+    stack["UpdatedBy"] = c.username.clone().into();
+    stack["UpdateDate"] = now_secs().into();
+    save(&s.db.lock().unwrap(), id, &stack)?;
+    Ok(Json(public(stack)))
+}
+
+/// `POST /api/stacks/webhooks/{uuid}`: answers 204 at once and redeploys in the background when
+/// the repository moved (or always with ForceUpdate).
+async fn webhook(State(s): State<AppState>, Path(w): Path<String>) -> ApiResult<StatusCode> {
+    if uuid::Uuid::parse_str(&w).is_err() {
+        return Err(bad_request("Invalid webhook identifier route variable"));
+    }
+    let stack = {
+        let conn = s.db.lock().unwrap();
+        db::list(&conn, BUCKET)?
+            .into_iter()
+            .find(|x| x["AutoUpdate"]["Webhook"] == w.as_str())
+    };
+    let Some(stack) = stack else {
+        return Err(not_found("Unable to find the stack by webhook ID"));
+    };
+    let id = stack["Id"].as_i64().unwrap_or(0);
+    let author = [&stack["UpdatedBy"], &stack["CreatedBy"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find(|a| !a.is_empty())
+        .unwrap_or("")
+        .to_string();
+    let author_exists = db::list(&s.db.lock().unwrap(), "users")?
+        .iter()
+        .any(|u| u["Username"] == author.as_str());
+    if !author_exists {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "Autoupdate for the stack isn't available",
+            "stack author user is missing",
+        ));
+    }
+    let full = load_with_secret(&s.db.lock().unwrap(), id)?.unwrap_or(stack);
+    let au = &full["AutoUpdate"];
+    let (pull, force) = (au["ForcePullImage"] == true, au["ForceUpdate"] == true);
+    tokio::spawn(async move {
+        if let Err(e) = refresh(&s, full, &author, pull, !force).await {
+            eprintln!("webhook failed to redeploy stack {id}: {}", e.details);
+        }
+    });
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::testutil::*;
+
+    #[test]
+    fn helpers() {
+        assert_eq!(public(json!({"Name": "x"})), json!({"Name": "x"}));
+        assert!(safe_relative("deploy/docker-compose.yml"));
+        assert!(!safe_relative("../etc/passwd"));
+        assert!(!safe_relative("/etc/passwd"));
+        assert!(!safe_relative("a/../../b"));
+        assert_eq!(branch_of("refs/heads/main"), "main");
+        assert_eq!(branch_of("refs/tags/v1"), "v1");
+        assert!(valid_name("web-1") && !valid_name("Web") && !valid_name("-x"));
+        let s =
+            public(json!({"GitConfig": {"Authentication": {"Username": "u", "Password": "p"}}}));
+        assert_eq!(s["GitConfig"]["Authentication"]["Password"], "");
+        let conn = db::open(":memory:").unwrap();
+        let st =
+            json!({"Id": 1, "GitConfig": {"Authentication": {"Username": "u", "Password": "p"}}});
+        save(&conn, 1, &st).unwrap();
+        assert!(
+            !db::get(&conn, BUCKET, 1)
+                .unwrap()
+                .unwrap()
+                .to_string()
+                .contains("\"p\"")
+        );
+        assert_eq!(load_with_secret(&conn, 1).unwrap().unwrap(), st);
+    }
+
+    #[tokio::test]
+    async fn create_validates_before_cloning() {
+        let (app, jwt) = app_with_admin().await;
+        let uri = "/api/stacks/create/standalone/repository?endpointId=1";
+        let bad_url =
+            json!({"Name": "web", "RepositoryURL": "file:///etc", "ComposeFile": "c.yml"});
+        let (st, _) = call(&app, "POST", uri, Some(&jwt), bad_url).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let escape =
+            json!({"Name": "web", "RepositoryURL": "https://x/y.git", "ComposeFile": "../c.yml"});
+        let (st, _) = call(&app, "POST", uri, Some(&jwt), escape).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _) = call(
+            &app,
+            "PUT",
+            "/api/stacks/9/git/redeploy?endpointId=1",
+            Some(&jwt),
+            json!({}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn update_git_and_webhook() {
+        let (app, jwt, st) = app_with_admin_state(state(None)).await;
+        let wh = "05de31a2-79fa-4644-9c12-faa67e5c49f0";
+        {
+            let conn = st.db.lock().unwrap();
+            let mut plain = json!({"Name": "plain", "EndpointId": 1});
+            db::insert(&conn, BUCKET, &mut plain).unwrap(); // id 1, no git
+            let mut g = json!({"Name": "web", "EndpointId": 1, "Type": 2, "EntryPoint": "a.yml",
+                "CreatedBy": "ghost", "GitConfig": {"URL": "https://x/y.git", "ConfigHash": "h",
+                "Authentication": null}, "AutoUpdate": {"Webhook": wh}});
+            db::insert(&conn, BUCKET, &mut g).unwrap(); // id 2
+        }
+        let (code, _) = call(&app, "POST", "/api/stacks/9/git", Some(&jwt), json!({})).await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        let (code, b) = call(&app, "POST", "/api/stacks/1/git", Some(&jwt), json!({})).await;
+        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{b}");
+        let body = json!({"RepositoryReferenceName": "refs/heads/dev", "ConfigFilePath": "b.yml",
+            "AutoUpdate": {"Webhook": wh, "ForceUpdate": true}, "Env": [{"name": "A", "value": "1"}]});
+        let (code, b) = call(&app, "POST", "/api/stacks/2/git", Some(&jwt), body).await;
+        assert_eq!(code, StatusCode::OK, "{b}");
+        assert_eq!(b["GitConfig"]["ReferenceName"], "refs/heads/dev");
+        assert_eq!(
+            (&b["EntryPoint"], &b["GitConfig"]["ConfigFilePath"]),
+            (&json!("b.yml"), &json!("b.yml"))
+        );
+        assert_eq!(b["AutoUpdate"]["ForceUpdate"], true);
+        assert_eq!(b["UpdatedBy"], "admin");
+        // Another stack may not take the same webhook.
+        {
+            let conn = st.db.lock().unwrap();
+            let mut g = json!({"Name": "x", "GitConfig": {"URL": "https://x/y.git"}});
+            db::insert(&conn, BUCKET, &mut g).unwrap(); // id 3
+        }
+        let (code, _) = call(
+            &app,
+            "POST",
+            "/api/stacks/3/git",
+            Some(&jwt),
+            json!({"AutoUpdate": {"Webhook": wh}}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        let bad = json!({"ConfigFilePath": "../x.yml"});
+        let (code, _) = call(&app, "POST", "/api/stacks/2/git", Some(&jwt), bad).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        // Webhooks need no login.
+        let (code, _) = call(&app, "POST", "/api/stacks/webhooks/nope", None, json!({})).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        let other = "/api/stacks/webhooks/15de31a2-79fa-4644-9c12-faa67e5c49f0";
+        let (code, _) = call(&app, "POST", other, None, json!({})).await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        // Stack 2 was last updated by admin, so the hook is accepted (deploy runs in the background).
+        let (code, _) = call(
+            &app,
+            "POST",
+            &format!("/api/stacks/webhooks/{wh}"),
+            None,
+            json!({}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::NO_CONTENT);
+        {
+            let conn = st.db.lock().unwrap();
+            let mut g = db::get(&conn, BUCKET, 2).unwrap().unwrap();
+            g["UpdatedBy"] = "".into();
+            db::put(&conn, BUCKET, 2, &g).unwrap();
+        }
+        let (code, _) = call(
+            &app,
+            "POST",
+            &format!("/api/stacks/webhooks/{wh}"),
+            None,
+            json!({}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT); // author "ghost" does not exist
+    }
+}

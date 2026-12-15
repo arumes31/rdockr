@@ -1,0 +1,20 @@
+name: README assets
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  assets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Optimise SVGs
+        run: npx --yes svgo@4 --multipass --config .github/assets/svgo.config.mjs .github/assets/*.svg
+      - name: Regenerate demo, screenshots and social preview
+        run: .github/assets/scripts/demo.sh
+      - uses: peter-evans/create-pull-request@v8
+        with:
+          branch: chore/readme-assets
+          title: "chore: regenerate README assets"
+          commit-message: "chore: regenerate README assets"
