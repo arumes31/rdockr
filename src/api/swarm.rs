@@ -46,13 +46,35 @@ pub fn normalize_name(name: &str) -> Option<String> {
 /// Names are also checked against those that would steer the docker CLI process itself,
 /// since `docker stack deploy` has no --env-file and gets them as process env.
 fn valid_env_name(n: &str) -> bool {
-    !n.is_empty()
+    env_name_chars(n)
         && n != "PATH"
         && !["DOCKER_", "COMPOSE_", "LD_"]
             .iter()
             .any(|p| n.starts_with(p))
+}
+
+/// `[A-Za-z_][A-Za-z0-9_]*`.
+pub(super) fn env_name_chars(n: &str) -> bool {
+    !n.is_empty()
         && !n.starts_with(|c: char| c.is_ascii_digit())
         && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The stack `Env` as process env pairs for `docker stack deploy`.
+pub(super) fn env_pairs(env: &Value) -> ApiResult<Vec<(String, String)>> {
+    match env {
+        Value::Null => Ok(vec![]),
+        Value::Array(a) => a
+            .iter()
+            .map(|e| {
+                let n = e["name"].as_str().unwrap_or("");
+                valid_env_name(n)
+                    .then(|| (n.to_string(), e["value"].as_str().unwrap_or("").to_string()))
+                    .ok_or_else(|| bad_request("Invalid environment variable name"))
+            })
+            .collect(),
+        _ => Err(bad_request("Invalid Env")),
+    }
 }
 
 struct Payload {
@@ -121,19 +143,7 @@ async fn create(s: AppState, c: Claims, q: EndpointQuery, p: Payload) -> ApiResu
     if p.content.trim().is_empty() {
         return Err(bad_request("Invalid stack file content"));
     }
-    let env: Vec<(String, String)> = match &p.env {
-        Value::Null => vec![],
-        Value::Array(a) => a
-            .iter()
-            .map(|e| {
-                let n = e["name"].as_str().unwrap_or("");
-                valid_env_name(n)
-                    .then(|| (n.to_string(), e["value"].as_str().unwrap_or("").to_string()))
-                    .ok_or_else(|| bad_request("Invalid environment variable name"))
-            })
-            .collect::<ApiResult<_>>()?,
-        _ => return Err(bad_request("Invalid Env")),
-    };
+    let env = env_pairs(&p.env)?;
     let socket = socket_of(&endpoints::load(&s, eid)?)?;
     let mut stack = json!({
         "Name": name, "Type": 1, "EndpointId": eid, "SwarmId": p.swarm_id,
@@ -187,7 +197,7 @@ async fn create(s: AppState, c: Claims, q: EndpointQuery, p: Payload) -> ApiResu
 
 /// `docker stack deploy`, args only (no shell); the stack env is passed as process env so the
 /// CLI can interpolate it into the compose file.
-async fn stack_deploy(
+pub(super) async fn stack_deploy(
     socket: &str,
     file: &str,
     name: &str,

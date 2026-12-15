@@ -20,6 +20,8 @@ const ENTRY: &str = "docker-compose.yml";
 const ACTIVE: i64 = 1;
 const INACTIVE: i64 = 2;
 const DEPLOYING: i64 = 3;
+/// Swarm stacks (swarm.rs) share this bucket but deploy with `docker stack`.
+const SWARM: i64 = 1;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -351,12 +353,23 @@ async fn update(
     Json(u): Json<Update>,
 ) -> ApiResult<Json<Value>> {
     require_admin(&c)?;
+    let lock = super::gitops::stack_lock(id);
+    let _guard = lock.lock().await;
     let mut st = load_for(&s, &c, id)?;
+    let swarm = st["Type"] == SWARM;
     if let Some(env) = &u.env {
         super::gitops::validate_env(env)?;
+        if swarm {
+            super::swarm::env_pairs(env)?;
+        }
     }
+    let entry = st["EntryPoint"].as_str().unwrap_or(ENTRY);
+    if !super::gitops::safe_relative(entry) {
+        return Err(bad_request("Invalid compose file path"));
+    }
+    let file = dir(id).join(entry);
     if let Some(content) = &u.content {
-        std::fs::write(dir(id).join(ENTRY), content).map_err(internal)?;
+        std::fs::write(&file, content).map_err(internal)?;
     }
     if let Some(env) = u.env {
         st["Env"] = env;
@@ -369,7 +382,25 @@ async fn update(
     } else {
         &["up", "-d"]
     };
-    compose(&s, &st, args).await?;
+    if swarm {
+        let socket = socket_of(&endpoints::load(
+            &s,
+            st["EndpointId"].as_i64().unwrap_or(0),
+        )?)?;
+        let env = super::swarm::env_pairs(&st["Env"])?;
+        let name = st["Name"].as_str().unwrap_or_default();
+        super::swarm::stack_deploy(&socket, &file.to_string_lossy(), name, &env)
+            .await
+            .map_err(|e| {
+                err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to deploy a stack",
+                    &e,
+                )
+            })?;
+    } else {
+        compose(&s, &st, args).await?;
+    }
     set_status(&mut st, ACTIVE);
     save(&s, &st)?;
     Ok(Json(st))
@@ -392,7 +423,13 @@ async fn stop(
 }
 
 async fn switch(s: AppState, c: Claims, id: i64, to: i64) -> ApiResult<Json<Value>> {
+    let lock = super::gitops::stack_lock(id);
+    let _guard = lock.lock().await;
     let mut st = load_for(&s, &c, id)?;
+    if st["Type"] == SWARM {
+        let m = "Starting or stopping a swarm stack is not supported";
+        return Err(err(StatusCode::BAD_REQUEST, m, m));
+    }
     if st["Status"] == to {
         let m = if to == ACTIVE {
             "Stack is already active"
@@ -422,12 +459,33 @@ async fn remove(
     Extension(c): Extension<Claims>,
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
+    let lock = super::gitops::stack_lock(id);
+    let _guard = lock.lock().await;
     let st = load_for(&s, &c, id)?;
-    if st["Status"] == ACTIVE {
+    if st["Type"] == SWARM {
+        // Swarm stacks have no start/stop, so they are always removed from the swarm.
+        let socket = socket_of(&endpoints::load(
+            &s,
+            st["EndpointId"].as_i64().unwrap_or(0),
+        )?)?;
+        let mut cmd = tokio::process::Command::new("docker");
+        cmd.arg("-H").arg(format!("unix://{socket}")).args([
+            "stack",
+            "rm",
+            st["Name"].as_str().unwrap_or_default(),
+        ]);
+        super::gitops::run(
+            cmd,
+            "Failed to remove a swarm stack",
+            super::gitops::DEPLOY_TIMEOUT,
+        )
+        .await?;
+    } else if st["Status"] == ACTIVE {
         compose(&s, &st, &["down", "--remove-orphans"]).await?;
     }
     let conn = s.db.lock().unwrap();
     db::delete(&conn, BUCKET, id)?;
+    db::delete(&conn, super::gitops::CREDENTIALS, id)?;
     let rc_id = access::stack_rc_id(&st["EndpointId"], st["Name"].as_str().unwrap_or(""));
     access::delete_rcs_for(&conn, &rc_id, access::rc_type::STACK)?;
     let _ = std::fs::remove_dir_all(dir(id));
@@ -483,6 +541,61 @@ mod tests {
         }
         let (st, _) = call(&app, "PUT", "/api/stacks/1", Some(&bob_jwt), json!({})).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "updates stay admin-only");
+    }
+
+    #[tokio::test]
+    async fn swarm_stacks_and_remove() {
+        let (app, jwt, state) = app_with_admin_state(state(None)).await;
+        {
+            let conn = state.db.lock().unwrap();
+            let mut e = json!({"Name": "local", "Type": 1, "URL": "unix:///nonexistent.sock"});
+            let eid = db::insert(&conn, endpoints::BUCKET, &mut e).unwrap();
+            let mut sw = json!({"Name": "sw", "Type": SWARM, "EndpointId": eid, "Status": ACTIVE});
+            db::insert(&conn, BUCKET, &mut sw).unwrap(); // id 1
+            let mut c = json!({"Name": "c", "Type": 2, "EndpointId": eid, "Status": INACTIVE});
+            let cid = db::insert(&conn, BUCKET, &mut c).unwrap(); // id 2
+            db::put(
+                &conn,
+                super::super::gitops::CREDENTIALS,
+                cid,
+                &json!({"Password": "p"}),
+            )
+            .unwrap();
+        }
+        for op in ["start", "stop"] {
+            let (st, e) = call(
+                &app,
+                "POST",
+                &format!("/api/stacks/1/{op}"),
+                Some(&jwt),
+                json!({}),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+        }
+        // No docker CLI here: the swarm path fails with its own message and keeps the stack.
+        let (st, e) = call(&app, "DELETE", "/api/stacks/1", Some(&jwt), json!({})).await;
+        assert_eq!(
+            (st, e["message"].clone()),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!("Failed to remove a swarm stack")
+            )
+        );
+        assert_eq!(
+            call(&app, "GET", "/api/stacks/1", Some(&jwt), json!({}))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let (st, _) = call(&app, "DELETE", "/api/stacks/2", Some(&jwt), json!({})).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        let conn = state.db.lock().unwrap();
+        assert!(
+            db::get(&conn, super::super::gitops::CREDENTIALS, 2)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

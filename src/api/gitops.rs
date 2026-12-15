@@ -28,6 +28,11 @@ pub const DEPLOY_TIMEOUT: Duration = Duration::from_secs(600);
 static LOCKS: LazyLock<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(Default::default);
 
+/// The per-stack lock; hold it across any change to a stack's files, record or deployment.
+pub(super) fn stack_lock(id: i64) -> Arc<tokio::sync::Mutex<()>> {
+    LOCKS.lock().unwrap().entry(id).or_default().clone()
+}
+
 pub const BUCKET: &str = "stacks";
 /// Git passwords, keyed by stack id, kept out of the `stacks` objects other modules return.
 pub const CREDENTIALS: &str = "stack_git_credentials";
@@ -97,7 +102,7 @@ fn project_dir(id: i64) -> PathBuf {
 }
 
 /// A path inside the repository: relative and without `..`.
-fn safe_relative(p: &str) -> bool {
+pub(super) fn safe_relative(p: &str) -> bool {
     !p.is_empty()
         && FsPath::new(p)
             .components()
@@ -241,7 +246,7 @@ pub(super) fn validate_env(env: &Value) -> ApiResult<()> {
             continue;
         };
         let value = p["value"].as_str().unwrap_or("");
-        if name.is_empty() || name.contains(['=', '\n', '\r']) || value.contains(['\n', '\r']) {
+        if !super::swarm::env_name_chars(name) || value.contains(['\n', '\r']) {
             return Err(bad_request(&format!(
                 "Invalid environment variable '{}'",
                 name.escape_debug()
@@ -480,7 +485,7 @@ async fn refresh(
     only_if_changed: bool,
     apply: impl Fn(&mut Value),
 ) -> ApiResult<Value> {
-    let lock = LOCKS.lock().unwrap().entry(id).or_default().clone();
+    let lock = stack_lock(id);
     let _guard = lock.lock().await;
     let gone = || not_found("Unable to find a stack with this identifier");
     let mut stack = load_with_secret(&s.db.lock().unwrap(), id)?.ok_or_else(gone)?;
@@ -499,8 +504,16 @@ async fn refresh(
         let _ = std::fs::remove_dir_all(&tmp);
         return Ok(public(stack));
     }
+    // Removed while cloning: don't redeploy it.
+    if db::get(&s.db.lock().unwrap(), BUCKET, id)?.is_none() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(gone());
+    }
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::rename(&tmp, &dir).map_err(internal)?;
+    if let Err(e) = std::fs::rename(&tmp, &dir) {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(internal(e));
+    }
     stack["ProjectPath"] = dir.to_string_lossy().into();
     stack["GitConfig"]["ConfigHash"] = hash.into();
     deploy(&stack, &endpoint, pull).await?;
@@ -537,6 +550,8 @@ async fn update_git(
     Json(p): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     require_admin(&c)?;
+    let lock = stack_lock(id);
+    let _guard = lock.lock().await;
     let mut stack = load_with_secret(&s.db.lock().unwrap(), id)?
         .ok_or_else(|| not_found("Unable to find a stack with this identifier"))?;
     if !stack["GitConfig"].is_object() {
@@ -596,8 +611,10 @@ async fn update_git(
     }
     stack["AdditionalFiles"] = extra;
     stack["AutoUpdate"] = p["AutoUpdate"].clone();
-    validate_env(&p["Env"])?;
-    stack["Env"] = p["Env"].clone();
+    if p["Env"].is_array() {
+        validate_env(&p["Env"])?;
+        stack["Env"] = p["Env"].clone();
+    }
     if stack["Type"] == 1 {
         stack["Option"] = json!({ "Prune": p["Prune"] == true });
     }
@@ -673,6 +690,9 @@ mod tests {
             json!([{"name": "A", "value": "x\r"}]),
             json!([{"name": "A=B", "value": ""}]),
             json!([{"name": "A\nB", "value": ""}]),
+            json!([{"name": "1A", "value": ""}]),
+            json!([{"name": "A-B", "value": ""}]),
+            json!([{"name": "", "value": ""}]),
         ] {
             assert!(write_env_file(&f, &bad).is_err(), "{bad}");
         }
@@ -757,6 +777,10 @@ mod tests {
         );
         assert_eq!(b["AutoUpdate"]["ForceUpdate"], true);
         assert_eq!(b["UpdatedBy"], "admin");
+        // Without Env in the request the stack keeps its variables.
+        let body = json!({"AutoUpdate": {"Webhook": wh, "ForceUpdate": true}});
+        let (code, b) = call(&app, "POST", "/api/stacks/2/git", Some(&jwt), body).await;
+        assert_eq!((code, &b["Env"][0]["name"]), (StatusCode::OK, &json!("A")));
         // Another stack may not take the same webhook.
         {
             let conn = st.db.lock().unwrap();
