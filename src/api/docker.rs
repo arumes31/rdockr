@@ -37,7 +37,7 @@ async fn proxy(
     let e = endpoints::load_for(&s, &c, id)?;
     let mut req = req;
     let method = req.method().clone();
-    super::registries::decorate_auth(&s, method.as_str(), &path, req.headers_mut())?;
+    super::registries::decorate_auth(&s, &c, method.as_str(), &path, req.headers_mut())?;
     super::docker_access::forward(&s, &c, &e, &path, req).await
 }
 

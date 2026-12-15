@@ -16,12 +16,14 @@ fn hex(b: &[u8]) -> String {
 }
 
 fn load_or_create(path: &std::path::Path) -> Keys {
-    let secret = match std::fs::read_to_string(path)
-        .ok()
-        .and_then(|p| p256::SecretKey::from_sec1_pem(&p).ok())
-    {
-        Some(k) => k,
-        None => {
+    // Only a missing file creates a key: a new key silently breaks every agent that pinned the old one.
+    let secret = match std::fs::read_to_string(path) {
+        Ok(p) => p256::SecretKey::from_sec1_pem(&p)
+            .unwrap_or_else(|e| panic!("agent signing key {} is invalid: {e}", path.display())),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            panic!("cannot read agent signing key {}: {e}", path.display())
+        }
+        Err(_) => {
             let mut seed = [0u8; 32];
             // shortcut: Linux-only entropy source (rdockr ships as a Linux image).
             std::io::Read::read_exact(
@@ -34,7 +36,7 @@ fn load_or_create(path: &std::path::Path) -> Keys {
                 .to_sec1_pem(Default::default())
                 .expect("encode agent signing key");
             let _ = std::fs::create_dir_all(path.parent().unwrap());
-            std::fs::write(path, pem.as_bytes()).expect("write agent signing key");
+            crate::tunnel::write_private(path, &pem).expect("write agent signing key");
             k
         }
     };
@@ -120,6 +122,15 @@ mod tests {
         let k = load_or_create(&path);
         // Reloading keeps the same key.
         assert_eq!(load_or_create(&path).public_hex, k.public_hex);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0);
+        }
+        // A corrupt key is an error, not a reason to replace it.
+        std::fs::write(&path, "garbage").unwrap();
+        assert!(std::panic::catch_unwind(|| load_or_create(&path)).is_err());
         // SPKI DER of a P-256 key is 91 bytes.
         assert_eq!(k.public_hex.len(), 182);
         let vk = VerifyingKey::from(&k.key);

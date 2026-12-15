@@ -247,6 +247,7 @@ async fn update(
         "TagIDs",
         "UserAccessPolicies",
         "TeamAccessPolicies",
+        "UserTrusted",
     ] {
         if let Some(v) = u.get(k) {
             // The update payload spells some fields differently from the stored object.
@@ -275,6 +276,7 @@ async fn remove(
     require_admin(&c)?;
     if db::delete(&s.db.lock().unwrap(), BUCKET, id)? {
         let _ = std::fs::remove_dir_all(tls_dir(id));
+        crate::tunnel::close(id);
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(endpoint_not_found(id))
