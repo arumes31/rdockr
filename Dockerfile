@@ -4,8 +4,11 @@ FROM rust:1-slim@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY vendor vendor
+# Dependencies first, against a stub main: this layer stays cached until Cargo.lock changes.
+RUN mkdir src && echo 'fn main() {}' > src/main.rs && cargo build --release --locked
 COPY src src
-RUN cargo build --release --locked
+# touch: the stub's build is newer than the real main.rs, so force cargo to rebuild it.
+RUN touch src/main.rs && cargo build --release --locked
 
 # Stage 2: runtime with the tools rdockr shells out to.
 FROM debian:stable-slim@sha256:a64d9dbf633e2a2503afac76be521dc25d9b5765150b30d31a3914d4ae969cab
