@@ -263,13 +263,20 @@ fn shells() -> &'static Shells {
 
 /// Registers an open kubectl shell of `user` on environment `id`; it is told to stop when the
 /// user loses access to the environment.
-pub fn register_shell(id: i64, user: i64) -> std::sync::Arc<tokio::sync::Notify> {
+/// Most shells one user may have open on one environment.
+pub const MAX_SHELLS: usize = 3;
+
+/// Registers a shell; `None` when the user already has `MAX_SHELLS` open.
+pub fn register_shell(id: i64, user: i64) -> Option<std::sync::Arc<tokio::sync::Notify>> {
     let n = std::sync::Arc::new(tokio::sync::Notify::new());
     let mut all = shells().lock().unwrap();
     let list = all.entry((id, user)).or_default();
     list.retain(|w| w.strong_count() > 0);
+    if list.len() >= MAX_SHELLS {
+        return None;
+    }
     list.push(std::sync::Arc::downgrade(&n));
-    n
+    Some(n)
 }
 
 fn close_shells(id: i64, user: i64) {
@@ -481,14 +488,19 @@ async fn unbind(admin: &kube::Target, path: &str, sa: &str) -> Result<(), BoxErr
     check(st, &v)
 }
 
+/// Namespace labels that stop "edit" users from running privileged pods.
+pub fn pod_security() -> Value {
+    json!({"metadata": {"labels": {"pod-security.kubernetes.io/enforce": "baseline"}}})
+}
+
 /// The ClusterRole every non-admin user is bound to.
 fn user_cluster_role() -> Value {
     json!({
         "metadata": {"name": USER_CR},
         "rules": [
-            {"verbs": ["list", "get"], "resources": ["namespaces", "nodes", "endpoints"], "apiGroups": [""]},
+            {"verbs": ["list", "get"], "resources": ["namespaces", "nodes"], "apiGroups": [""]},
             {"verbs": ["list"], "resources": ["storageclasses"], "apiGroups": ["storage.k8s.io"]},
-            {"verbs": ["list", "get"], "resources": ["namespaces", "pods", "nodes"], "apiGroups": ["metrics.k8s.io"]},
+            {"verbs": ["list", "get"], "resources": ["namespaces", "nodes"], "apiGroups": ["metrics.k8s.io"]},
             {"verbs": ["list"], "resources": ["ingressclasses"], "apiGroups": ["networking.k8s.io"]},
         ],
     })
@@ -564,6 +576,12 @@ pub async fn setup_user(
         let rbs = format!("/apis/rbac.authorization.k8s.io/v1/namespaces/{ns}/rolebindings");
         let rb = format!("rdockr-rb-{instance}-{ns}");
         if granted.contains(ns) {
+            if !SYSTEM_NAMESPACES.contains(&ns) {
+                let p = format!("/api/v1/namespaces/{ns}");
+                let (st, v) =
+                    kube::send(admin, "PATCH", &p, Some(&pod_security()), "rdockr").await?;
+                check(st, &v)?;
+            }
             bind(admin, &rbs, &rb, "edit", &sa).await?;
         } else {
             unbind(admin, &format!("{rbs}/{rb}"), &sa).await?;
@@ -704,12 +722,32 @@ mod tests {
 
     #[test]
     fn shells_closed() {
-        let n = register_shell(9, 4);
-        let other = register_shell(9, 5);
+        let n = register_shell(9, 4).unwrap();
+        let other = register_shell(9, 5).unwrap();
         close_shells(9, 4);
         // notify_one stores a permit, so the shell stops even if it was not waiting yet.
         assert!(n.notified().now_or_never().is_some());
         assert!(other.notified().now_or_never().is_none());
+    }
+
+    #[test]
+    fn shell_cap() {
+        let held: Vec<_> = (0..MAX_SHELLS)
+            .map(|_| register_shell(8, 1).unwrap())
+            .collect();
+        assert!(register_shell(8, 1).is_none());
+        drop(held);
+        assert!(register_shell(8, 1).is_some());
+    }
+
+    #[test]
+    fn user_role_and_pod_security() {
+        let r = user_cluster_role().to_string();
+        assert!(!r.contains("endpoints") && !r.contains("\"pods\""));
+        assert_eq!(
+            pod_security()["metadata"]["labels"]["pod-security.kubernetes.io/enforce"],
+            "baseline"
+        );
     }
 
     #[test]

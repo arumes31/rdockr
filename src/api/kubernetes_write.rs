@@ -1408,6 +1408,7 @@ async fn update_ingress_controllers(
     Path(id): Path<i64>,
     body: Bytes,
 ) -> ApiResult<StatusCode> {
+    super::require_admin(&c)?;
     let e = endpoints::load_for(&s, &c, id)?;
     let payload: Vec<Value> = decode(&body, BAD_PAYLOAD)?;
     let mut ctrls = current_controllers(&s, &c, id, &e).await?;
@@ -1427,6 +1428,7 @@ async fn update_ingress_controllers_ns(
     Path((id, ns)): Path<(i64, String)>,
     body: Bytes,
 ) -> ApiResult<StatusCode> {
+    super::require_admin(&c)?;
     let e = endpoints::load_for(&s, &c, id)?;
     let payload: Vec<Value> = decode(&body, BAD_PAYLOAD)?;
     let updated = block_in_namespace(&stored_classes(&e), &payload, &ns);
@@ -2004,6 +2006,21 @@ pub fn pod_restart_gate(metrics: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ingress_controller_updates_need_admin() {
+        use crate::api::testutil::*;
+        let (app, admin) = app_with_admin().await;
+        create_user(&app, &admin, "bob", 2).await;
+        let bt = login_as(&app, "bob", PW).await;
+        for path in [
+            "/api/kubernetes/1/ingresscontrollers",
+            "/api/kubernetes/1/namespaces/dev/ingresscontrollers",
+        ] {
+            let (code, _) = call(&app, "PUT", path, Some(&bt), json!([])).await;
+            assert_eq!(code, StatusCode::FORBIDDEN, "{path}");
+        }
+    }
 
     #[test]
     fn deployment_builders() {

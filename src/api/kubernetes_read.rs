@@ -1,7 +1,7 @@
 //! Kubernetes read routes: dashboard, node limits, RBAC check, ingress classes, pod and
 //! ReplicaSet lists, volumes and the kubeconfig download.
 use super::kube_access::{self, cluster_for};
-use super::kubernetes::{list, ns_path, pvc_apps, pvc_detail, pvc_owners, quantity};
+use super::kubernetes::{encode, list, ns_path, pvc_apps, pvc_detail, pvc_owners, quantity};
 use super::kubernetes_resources::{persistent_volume_info, send};
 use super::kubernetes_write::{ListOptions, trim_for_read, with_selectors};
 use super::{ApiResult, Claims, access, endpoints, err, internal, settings};
@@ -352,11 +352,15 @@ async fn replica_sets(
     let path = with_selectors(ns_path("/apis/apps/v1", &ns, "replicasets"), &q.list);
     let mut items = list(&s, &c, id, &path).await?;
     if !q.deployment.is_empty() {
-        let admin = cluster_for(&s, &c, id).await?.admin;
+        let cl = cluster_for(&s, &c, id).await?;
+        if cl.namespaces.as_ref().is_some_and(|n| !n.contains(&ns)) {
+            return Err(super::forbidden());
+        }
+        let admin = cl.admin;
         let p = format!(
             "{}/{}",
             ns_path("/apis/apps/v1", &ns, "deployments"),
-            q.deployment
+            encode(&q.deployment)
         );
         let (st, d) = send(&admin, "GET", &p, None).await?;
         if !st.is_success() {

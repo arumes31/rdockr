@@ -219,6 +219,13 @@ fn ns_labels(p: &NamespaceDetails) -> Value {
     })
 }
 
+/// A new namespace; it enforces the baseline pod security standard.
+fn namespace_body(p: &NamespaceDetails, labels: &Value) -> Value {
+    let mut l = labels.clone();
+    l["pod-security.kubernetes.io/enforce"] = "baseline".into();
+    json!({"metadata": {"name": p.name, "annotations": p.annotations, "labels": l}})
+}
+
 pub async fn create_namespace(
     State(s): State<AppState>,
     Extension(c): Extension<Claims>,
@@ -228,7 +235,7 @@ pub async fn create_namespace(
     let p = parse_details(&body, "namespace create")?;
     let t = cluster_for(&s, &c, id).await?.caller;
     let labels = ns_labels(&p);
-    let ns = json!({"metadata": {"name": p.name, "annotations": p.annotations, "labels": labels}});
+    let ns = namespace_body(&p, &labels);
     let (st, v) = send(&t, "POST", "/api/v1/namespaces", Some(&ns)).await?;
     if !st.is_success() {
         return Err(write_err(st, &v, "create the namespace"));
@@ -237,7 +244,7 @@ pub async fn create_namespace(
     Ok(Json(v))
 }
 
-/// Replaces the namespace with only its name and annotations.
+/// Patches the namespace's annotations; its labels are kept.
 pub async fn update_namespace(
     State(s): State<AppState>,
     Extension(c): Extension<Claims>,
@@ -246,9 +253,9 @@ pub async fn update_namespace(
 ) -> ApiResult<Json<Value>> {
     let p = parse_details(&body, "namespace update")?;
     let t = cluster_for(&s, &c, id).await?.caller;
-    let ns = json!({"metadata": {"name": p.name, "annotations": p.annotations}});
+    let ns = json!({"metadata": {"annotations": p.annotations}});
     let path = format!("/api/v1/namespaces/{}", encode(&p.name));
-    let (st, v) = send(&t, "PUT", &path, Some(&ns)).await?;
+    let (st, v) = send(&t, "PATCH", &path, Some(&ns)).await?;
     if !st.is_success() {
         return Err(write_err(st, &v, "update the namespace"));
     }
@@ -1142,6 +1149,14 @@ pub async fn kubectl_shell(
     } else {
         kube_access::sa_name(&s.instance_id, c.id)
     };
+    // Closed when the user loses access to the environment.
+    let stop = kube_access::register_shell(q.endpoint_id, c.id).ok_or_else(|| {
+        err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many open shells",
+            &format!("at most {} shells per user", kube_access::MAX_SHELLS),
+        )
+    })?;
     let pns = kube_access::RDOCKR_NS;
     let (st, v) = send(
         &cl.admin,
@@ -1229,8 +1244,6 @@ pub async fn kubectl_shell(
         "kubectl-shell"
     };
     let t = cl.admin;
-    // Closed when the user loses access to the environment.
-    let stop = kube_access::register_shell(q.endpoint_id, c.id);
     Ok(ws.on_upgrade(move |w| async move {
         tokio::select! {
             _ = stop.notified() => {}
@@ -1266,6 +1279,15 @@ fn shell_pod(sa: &str, image: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_namespace_enforces_baseline() {
+        let p: NamespaceDetails = serde_json::from_value(json!({"Name": "dev"})).unwrap();
+        let ns = namespace_body(&p, &ns_labels(&p));
+        let l = &ns["metadata"]["labels"];
+        assert_eq!(l["pod-security.kubernetes.io/enforce"], "baseline");
+        assert_eq!(l["io.rdockr.kubernetes.resourcepool.name"], "dev");
+    }
 
     #[test]
     fn helpers() {
