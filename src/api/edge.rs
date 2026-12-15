@@ -247,7 +247,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
         };
-        assert!(crate::tunnel::addr(&get()).await.is_err());
+        assert!(crate::tunnel::addr(&st, &get()).await.is_err());
         assert_eq!(poll("a1", "1").await.1["credentials"], "");
         // An admin trusts it through PUT; then the poll hands out credentials.
         let (code, _) = call(
@@ -262,7 +262,7 @@ mod tests {
         assert_eq!(get()["UserTrusted"], true);
         let _ = tokio::time::timeout(
             std::time::Duration::from_millis(50),
-            crate::tunnel::addr(&get()),
+            crate::tunnel::addr(&st, &get()),
         )
         .await;
         assert_ne!(poll("a1", "1").await.1["credentials"], "");

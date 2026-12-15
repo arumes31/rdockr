@@ -43,9 +43,14 @@ async fn proxy(
 
 /// Sends one request to the environment's engine: a local unix socket, a remote tcp:// (TLS)
 /// engine, or an Edge agent through its reverse tunnel.
-pub async fn send(endpoint: &serde_json::Value, target: &str, mut req: Request<Body>) -> Response {
+pub async fn send(
+    s: &crate::AppState,
+    endpoint: &serde_json::Value,
+    target: &str,
+    mut req: Request<Body>,
+) -> Response {
     if endpoint["Type"] == super::edge::EDGE_DOCKER {
-        let addr = match crate::tunnel::addr(endpoint).await {
+        let addr = match crate::tunnel::addr(s, endpoint).await {
             Ok(a) => a,
             Err(e) => {
                 return axum::response::IntoResponse::into_response(err(

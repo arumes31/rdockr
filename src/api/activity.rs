@@ -26,8 +26,19 @@ fn cap(s: &str) -> &str {
     s.char_indices().nth(128).map_or(s, |(i, _)| &s[..i])
 }
 
+/// `cap`, plus a short digest of the whole path when cut, so distinct paths stay distinct.
+fn cap_path(p: &str) -> String {
+    let c = cap(p);
+    if c.len() == p.len() {
+        return p.to_string();
+    }
+    let d = <sha2::Sha256 as sha2::Digest>::digest(p.as_bytes());
+    let h: String = d[..6].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{c}~{h}")
+}
+
 pub fn record(s: &AppState, username: &str, action: &str, path: &str, status: u16) {
-    let (username, path) = (cap(username), cap(path));
+    let (username, path) = (cap(username), cap_path(path));
     let mut e = json!({ "Timestamp": now_secs(), "Username": username, "Action": action,
         "Path": path, "Status": status });
     let conn = s.db.lock().unwrap();
@@ -72,11 +83,18 @@ mod tests {
     use axum::http::StatusCode;
     use serde_json::json;
 
+    #[test]
+    fn long_paths_keep_a_digest() {
+        let (a, b) = ("/x".repeat(100) + "a", "/x".repeat(100) + "b");
+        assert_ne!(super::cap_path(&a), super::cap_path(&b));
+        assert_eq!(super::cap_path("/short"), "/short");
+    }
+
     #[tokio::test]
     async fn records_logins_and_writes() {
         let (app, admin) = app_with_admin().await;
         create_user(&app, &admin, "bob", 2).await;
-        let bt = login_as(&app, "bob", PW).await;
+        let bt = login_as(&app, "bob", test_pw()).await;
         let (st, _) = call(
             &app,
             "POST",
@@ -93,7 +111,7 @@ mod tests {
                 &app,
                 "GET",
                 "/api/rdockr/activity",
-                Some(&login_as(&app, "bob", PW).await),
+                Some(&login_as(&app, "bob", test_pw()).await),
                 json!({})
             )
             .await
@@ -134,7 +152,9 @@ mod tests {
             "{rows:?}"
         );
         assert!(!rows.iter().any(|r| r.contains("GET")), "{rows:?}");
-        assert!(!log.to_string().contains("wrong-password") && !log.to_string().contains(PW));
+        assert!(
+            !log.to_string().contains("wrong-password") && !log.to_string().contains(test_pw())
+        );
         assert!(log[0]["Id"].as_i64() > log[1]["Id"].as_i64());
     }
 

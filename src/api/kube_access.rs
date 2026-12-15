@@ -493,6 +493,12 @@ pub fn pod_security() -> Value {
     json!({"metadata": {"labels": {"pod-security.kubernetes.io/enforce": "baseline"}}})
 }
 
+/// True unless the namespace already enforces baseline or the stricter "restricted".
+fn needs_baseline(ns: &Value) -> bool {
+    let l = &ns["metadata"]["labels"]["pod-security.kubernetes.io/enforce"];
+    !matches!(l.as_str(), Some("baseline" | "restricted"))
+}
+
 /// The ClusterRole every non-admin user is bound to.
 fn user_cluster_role() -> Value {
     json!({
@@ -576,7 +582,7 @@ pub async fn setup_user(
         let rbs = format!("/apis/rbac.authorization.k8s.io/v1/namespaces/{ns}/rolebindings");
         let rb = format!("rdockr-rb-{instance}-{ns}");
         if granted.contains(ns) {
-            if !SYSTEM_NAMESPACES.contains(&ns) {
+            if !SYSTEM_NAMESPACES.contains(&ns) && needs_baseline(n) {
                 let p = format!("/api/v1/namespaces/{ns}");
                 let (st, v) =
                     kube::send(admin, "PATCH", &p, Some(&pod_security()), "rdockr").await?;
@@ -738,6 +744,16 @@ mod tests {
         assert!(register_shell(8, 1).is_none());
         drop(held);
         assert!(register_shell(8, 1).is_some());
+    }
+
+    #[test]
+    fn baseline_never_weakens_restricted() {
+        let ns =
+            |l: &str| json!({"metadata": {"labels": {"pod-security.kubernetes.io/enforce": l}}});
+        assert!(!super::needs_baseline(&ns("restricted")));
+        assert!(!super::needs_baseline(&ns("baseline")));
+        assert!(super::needs_baseline(&ns("privileged")));
+        assert!(super::needs_baseline(&json!({"metadata": {}})));
     }
 
     #[test]

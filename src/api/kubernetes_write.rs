@@ -2012,7 +2012,7 @@ mod tests {
         use crate::api::testutil::*;
         let (app, admin) = app_with_admin().await;
         create_user(&app, &admin, "bob", 2).await;
-        let bt = login_as(&app, "bob", PW).await;
+        let bt = login_as(&app, "bob", test_pw()).await;
         for path in [
             "/api/kubernetes/1/ingresscontrollers",
             "/api/kubernetes/1/namespaces/dev/ingresscontrollers",

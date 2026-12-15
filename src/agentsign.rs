@@ -36,7 +36,14 @@ fn load_or_create(path: &std::path::Path) -> Keys {
                 .to_sec1_pem(Default::default())
                 .expect("encode agent signing key");
             let _ = std::fs::create_dir_all(path.parent().unwrap());
-            crate::tunnel::write_private(path, &pem).expect("write agent signing key");
+            // Temp file + rename, so a crash never leaves a half-written key behind.
+            let tmp = path.with_extension("key.tmp");
+            if let Err(e) =
+                crate::tunnel::write_private(&tmp, &pem).and_then(|_| std::fs::rename(&tmp, path))
+            {
+                let _ = std::fs::remove_file(&tmp);
+                panic!("write agent signing key: {e}");
+            }
             k
         }
     };

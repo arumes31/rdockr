@@ -356,22 +356,27 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/big.json", l.local_addr().unwrap());
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = hits.clone();
         tokio::spawn(async move {
-            // Only one connection: a second fetch would hang until the client timeout.
-            let (mut c, _) = l.accept().await.unwrap();
-            let _ = c.read(&mut [0; 1024]).await;
-            let big = vec![b' '; super::MAX_TEMPLATES_BYTES + 1];
-            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", big.len());
-            let _ = c.write_all(head.as_bytes()).await;
-            let _ = c.write_all(&big).await;
+            // Valid JSON with a real template, padded past the cap: only the size rejects it.
+            let pad = " ".repeat(super::MAX_TEMPLATES_BYTES);
+            let big = format!(r#"{{"version":"3","templates":[{{"title":"t"}}]{pad}}}"#);
+            while let Ok((mut c, _)) = l.accept().await {
+                h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = c.read(&mut [0; 1024]).await;
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", big.len());
+                let _ = c.write_all(head.as_bytes()).await;
+                let _ = c.write_all(big.as_bytes()).await;
+            }
         });
         let empty = json!({"version":"3","templates":[]});
         assert_eq!(super::load_templates(&url).await, empty);
-        let t = std::time::Instant::now();
         assert_eq!(super::load_templates(&url).await, empty);
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(1),
-            "not refetched"
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "refetched"
         );
     }
 

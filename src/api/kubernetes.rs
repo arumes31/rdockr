@@ -89,7 +89,7 @@ pub async fn cluster_of(s: &AppState, id: i64) -> ApiResult<kube::Target> {
         }
         Some(AGENT_KUBE) => Ok(kube::agent(url)),
         Some(super::edge::EDGE_KUBE) => {
-            let addr = crate::tunnel::addr(&e).await.map_err(|d| {
+            let addr = crate::tunnel::addr(s, &e).await.map_err(|d| {
                 err(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "failed to activate the chisel reverse tunnel. check if the tunnel port is open at the rdockr instance",
@@ -214,7 +214,9 @@ async fn proxy(
 
 /// A `dryRun` query parameter, or a DeleteOptions body with a non-empty `dryRun`.
 fn is_dry_run(query: Option<&str>, body: &[u8]) -> bool {
-    let in_query = query.unwrap_or("").split('&').any(|kv| kv == "dryRun=All");
+    // Parsed (percent-decoded) so `dryRun=%41ll` counts like `dryRun=All`.
+    let in_query = reqwest::Url::parse(&format!("http://x/?{}", query.unwrap_or("")))
+        .is_ok_and(|u| u.query_pairs().any(|(k, v)| k == "dryRun" && v == "All"));
     let in_body = serde_json::from_slice::<Value>(body).is_ok_and(|v| {
         v["dryRun"]
             .as_array()
@@ -1512,6 +1514,7 @@ mod tests {
     #[test]
     fn dry_run_deletes() {
         assert!(is_dry_run(Some("dryRun=All"), b""));
+        assert!(is_dry_run(Some("a=1&dryRun=%41ll"), b""));
         assert!(is_dry_run(None, br#"{"dryRun":["All"]}"#));
         assert!(!is_dry_run(
             Some("propagationPolicy=Foreground"),

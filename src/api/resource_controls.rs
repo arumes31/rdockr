@@ -167,12 +167,35 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
+    async fn editor_keeps_grants_of_teams_it_cannot_see() {
+        let (app, admin) = app_with_admin().await;
+        let bob = create_user(&app, &admin, "bob", 2).await;
+        let a = Some(admin.as_str());
+        let (_, t1) = call(&app, "POST", "/api/teams", a, json!({"Name": "t1"})).await;
+        let (_, t2) = call(&app, "POST", "/api/teams", a, json!({"Name": "t2"})).await;
+        let m = json!({"UserID": bob, "TeamID": t1["Id"], "Role": 2});
+        call(&app, "POST", "/api/team_memberships", a, m).await;
+        let body = json!({"ResourceID":"vol_y","Type":3,"Teams":[t1["Id"], t2["Id"]]});
+        let (_, rc) = call(&app, "POST", "/api/resource_controls", a, body).await;
+        let url = format!("/api/resource_controls/{}", rc["Id"]);
+        let bt = login_as(&app, "bob", test_pw()).await;
+        // What the UI sends: the hidden team t2 kept, bob added.
+        let keep = json!({"Users":[bob],"Teams":[t1["Id"], t2["Id"]]});
+        let (st, rc) = call(&app, "PUT", &url, Some(&bt), keep).await;
+        assert_eq!(st, StatusCode::OK, "{rc}");
+        assert_eq!(rc["TeamAccesses"].as_array().unwrap().len(), 2);
+        let drop = json!({"Users":[bob],"Teams":[t1["Id"]]});
+        let st = call(&app, "PUT", &url, Some(&bt), drop).await.0;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
     async fn sharing_rules() {
         let (app, admin) = app_with_admin().await;
         let bob = create_user(&app, &admin, "bob", 2).await;
         let eve = create_user(&app, &admin, "eve", 2).await;
-        let bt = login_as(&app, "bob", PW).await;
-        let et = login_as(&app, "eve", PW).await;
+        let bt = login_as(&app, "bob", test_pw()).await;
+        let et = login_as(&app, "eve", test_pw()).await;
         let body = json!({"ResourceID":"vol_x","Type":3,"Users":[bob]});
         assert_eq!(
             call(

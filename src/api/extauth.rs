@@ -27,7 +27,10 @@ const STATE_COOKIE: &str = "rdockr_oauth_state";
 
 /// Redirects to the provider's authorization URL with a fresh `state`, kept in a cookie.
 async fn oauth_login(State(st): State<AppState>) -> ApiResult<Response> {
-    let settings = settings(&st.db.lock().unwrap())?;
+    let (settings, flag) = {
+        let c = st.db.lock().unwrap();
+        (settings(&c)?, auth::secure_flag(&c)?)
+    };
     let o = &settings["OAuthSettings"];
     if auth_method(&settings) != 3 {
         return Err(err(
@@ -47,7 +50,7 @@ async fn oauth_login(State(st): State<AppState>) -> ApiResult<Response> {
         .append_pair("state", &state);
     // Lax: the provider's redirect back is a top-level cross-site navigation.
     let cookie = format!(
-        "{STATE_COOKIE}={state}; Path=/api/auth/oauth; HttpOnly; SameSite=Lax; Max-Age=600"
+        "{STATE_COOKIE}={state}; Path=/api/auth/oauth; HttpOnly; SameSite=Lax; Max-Age=600{flag}"
     );
     Ok((
         StatusCode::FOUND,
@@ -365,11 +368,13 @@ async fn oauth_validate(
         super::kube_access::reconcile(&st, None, None);
     }
     let jwt = auth::issue_token(&st, &user).map_err(|e| internal(e.details))?;
-    let cookie = {
+    let (cookie, flag) = {
         let c = st.db.lock().unwrap();
-        auth::session_cookie(&c, &jwt, super::settings::session_secs(&c)?)?
+        let cookie = auth::session_cookie(&c, &jwt, super::settings::session_secs(&c)?)?;
+        (cookie, auth::secure_flag(&c)?)
     };
-    let clear = format!("{STATE_COOKIE}=; Path=/api/auth/oauth; HttpOnly; SameSite=Lax; Max-Age=0");
+    let clear =
+        format!("{STATE_COOKIE}=; Path=/api/auth/oauth; HttpOnly; SameSite=Lax; Max-Age=0{flag}");
     let mut res = ([(header::SET_COOKIE, cookie)], Json(json!({ "jwt": jwt }))).into_response();
     res.headers_mut()
         .append(header::SET_COOKIE, clear.parse().map_err(internal)?);

@@ -178,7 +178,7 @@ async fn create(s: AppState, c: Claims, q: EndpointQuery, p: Payload) -> ApiResu
         tokio::fs::write(&file, &p.content)
             .await
             .map_err(|e| e.to_string())?;
-        stack_deploy(&socket, &file, &name, &env).await
+        stack_deploy(&socket, &file, &name, &env, false).await
     }
     .await;
     let conn = s.db.lock().unwrap();
@@ -202,10 +202,12 @@ pub(super) async fn stack_deploy(
     file: &str,
     name: &str,
     env: &[(String, String)],
+    prune: bool,
 ) -> Result<(), String> {
     let limit = super::gitops::DEPLOY_TIMEOUT;
     let run = tokio::process::Command::new("docker")
         .args(["--host", &format!("unix://{socket}"), "stack", "deploy"])
+        .args(prune.then_some("--prune"))
         .args(["--with-registry-auth", "--compose-file", file, name])
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .kill_on_drop(true)

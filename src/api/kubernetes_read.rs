@@ -819,7 +819,7 @@ mod tests {
             db::insert(&st.db.lock().unwrap(), endpoints::BUCKET, &mut e).unwrap();
         }
         let bob = create_user(&app, &admin, "bob", 2).await;
-        let bt = login_as(&app, "bob", PW).await;
+        let bt = login_as(&app, "bob", test_pw()).await;
         // bob may use neither environment.
         let (code, _) = call(
             &app,

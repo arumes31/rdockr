@@ -369,11 +369,11 @@ mod tests {
         let eve = create_user(&app, &admin, "eve", 2).await;
         for (body, want) in [
             (
-                json!({"Username":"bob","Password":PW,"Role":2}),
+                json!({"Username":"bob","Password":test_pw(),"Role":2}),
                 StatusCode::CONFLICT,
             ),
             (
-                json!({"Username":"BOB","Password":PW,"Role":2}),
+                json!({"Username":"BOB","Password":test_pw(),"Role":2}),
                 StatusCode::CONFLICT,
             ),
             (
@@ -381,11 +381,11 @@ mod tests {
                 StatusCode::BAD_REQUEST,
             ),
             (
-                json!({"Username":"x","Password":PW,"Role":3}),
+                json!({"Username":"x","Password":test_pw(),"Role":3}),
                 StatusCode::BAD_REQUEST,
             ),
             (
-                json!({"Username":"a b","Password":PW,"Role":2}),
+                json!({"Username":"a b","Password":test_pw(),"Role":2}),
                 StatusCode::BAD_REQUEST,
             ),
         ] {
@@ -401,7 +401,7 @@ mod tests {
         assert_eq!(all[1], json!({"Id": bob, "Username": "bob", "Role": 2}));
         assert!(!all.to_string().contains("Password"));
 
-        let bt = login_as(&app, "bob", PW).await;
+        let bt = login_as(&app, "bob", test_pw()).await;
         let (_, seen) = call(&app, "GET", "/api/users", Some(&bt), json!({})).await;
         assert_eq!(
             seen.as_array().unwrap().len(),
@@ -414,7 +414,7 @@ mod tests {
             (
                 "POST",
                 "/api/users".to_string(),
-                json!({"Username":"x","Password":PW,"Role":1}),
+                json!({"Username":"x","Password":test_pw(),"Role":1}),
             ),
             ("PUT", u(bob), json!({"Role":1})),
             ("PUT", u(eve), json!({"Role":2})),
@@ -425,7 +425,7 @@ mod tests {
             (
                 "PUT",
                 format!("{}/passwd", u(eve)),
-                json!({"Password":PW,"NewPassword":PW}),
+                json!({"Password":test_pw(),"NewPassword":test_pw()}),
             ),
             ("PUT", u(bob), json!({"NewPassword":"anotherlongpassword"})),
         ] {
@@ -455,7 +455,7 @@ mod tests {
                 "PUT",
                 &format!("{}/passwd", u(bob)),
                 Some(&bt),
-                pw(PW, "short")
+                pw(test_pw(), "short")
             )
             .await
             .0,
@@ -467,7 +467,7 @@ mod tests {
                 "PUT",
                 &format!("{}/passwd", u(bob)),
                 Some(&bt),
-                pw(PW, "anotherlongpassword")
+                pw(test_pw(), "anotherlongpassword")
             )
             .await
             .0,

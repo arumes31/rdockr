@@ -186,13 +186,19 @@ fn unused_port(t: &HashMap<i64, Tunnel>) -> u16 {
 }
 
 /// Opens (or keeps) the tunnel of an Edge environment and returns its port.
-fn open(e: &Value) -> Result<u16, String> {
+fn open(s: &crate::AppState, e: &Value) -> Result<u16, String> {
     let id = e["Id"].as_i64().unwrap_or(0);
+    let mut t = TUNNELS.lock().unwrap();
+    // Re-read under the lock: a revoke or delete that lands before `close` runs is seen here,
+    // so a stale copy of the environment cannot reopen its tunnel.
+    let e = crate::db::get(&s.db.lock().unwrap(), crate::api::endpoints::BUCKET, id)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     let edge_id = e["EdgeID"].as_str().unwrap_or("");
     if id == 0 || edge_id.is_empty() || e["UserTrusted"] != true {
         return Err("cannot open a tunnel for an invalid environment".into());
     }
-    let mut t = TUNNELS.lock().unwrap();
     t.retain(|_, x| !x.expired());
     if let Some(x) = t.get_mut(&id) {
         x.last = Instant::now();
@@ -219,8 +225,8 @@ fn open(e: &Value) -> Result<u16, String> {
 
 /// Opens the tunnel and waits (up to two check-in intervals) until
 /// the agent's reverse port accepts connections.
-pub async fn addr(e: &Value) -> Result<String, String> {
-    let port = open(e)?;
+pub async fn addr(s: &crate::AppState, e: &Value) -> Result<String, String> {
+    let port = open(s, e)?;
     let checkin = e["EdgeCheckinInterval"]
         .as_u64()
         .filter(|&i| i > 0)
@@ -469,8 +475,18 @@ mod tests {
 
     #[test]
     fn open_needs_a_bound_agent() {
-        assert!(open(&serde_json::json!({"Id": 77, "EdgeID": ""})).is_err());
-        let p = open(&serde_json::json!({"Id": 77, "EdgeID": "a", "UserTrusted": true})).unwrap();
+        let s = crate::api::testutil::state(None);
+        let put = |e: serde_json::Value| {
+            crate::db::put(&s.db.lock().unwrap(), crate::api::endpoints::BUCKET, 77, &e).unwrap()
+        };
+        let trusted = serde_json::json!({"Id": 77, "EdgeID": "a", "UserTrusted": true});
+        put(serde_json::json!({"Id": 77, "EdgeID": ""}));
+        assert!(
+            open(&s, &trusted).is_err(),
+            "stale copy must not win over the stored one"
+        );
+        put(trusted.clone());
+        let p = open(&s, &trusted).unwrap();
         let (st, port, cred) = status(77);
         assert_eq!((st, port), ("REQUIRED", p));
         assert!(!cred.contains(':'));

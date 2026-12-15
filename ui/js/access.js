@@ -10,12 +10,16 @@ const principals = async () => {
   return { users, teams };
 };
 
-/** Checkbox list of { id, label }; returns { el, value() -> ids }. */
+/**
+ * Checkbox list of { id, label }; returns { el, value() -> ids }. Selected ids the list cannot
+ * show (e.g. teams a non-admin isn't in) stay in value(), so saving never drops them.
+ */
 function picker(legend, items, selected) {
+  const hidden = selected.filter((id) => !items.some((it) => it.id === id));
   const boxes = items.map((it) => [it.id, h('input', { type: 'checkbox', checked: selected.includes(it.id) })]);
   const el = h('fieldset', { class: 'picker' }, h('legend', {}, legend),
     items.length ? boxes.map(([, b], i) => h('label', { class: 'chk' }, b, items[i].label)) : h('span', { class: 'muted' }, 'None'));
-  return { el, value: () => boxes.filter(([, b]) => b.checked).map(([id]) => id) };
+  return { el, value: () => [...hidden, ...boxes.filter(([, b]) => b.checked).map(([id]) => id)] };
 }
 
 const userItems = (users) => users.filter((u) => u.Role !== 1).map((u) => ({ id: u.Id, label: u.Username }));

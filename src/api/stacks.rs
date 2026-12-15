@@ -48,6 +48,23 @@ pub fn normalize_name(name: &str) -> ApiResult<String> {
     Ok(n)
 }
 
+/// Refuses `file` unless its real parent stays inside `base` and `file` is not a symlink, so
+/// a symlink in the stack directory cannot redirect the write elsewhere.
+fn check_inside(base: &std::path::Path, file: &std::path::Path) -> ApiResult<()> {
+    let bad = || bad_request("Invalid compose file path");
+    let base = base.canonicalize().map_err(internal)?;
+    let parent = file
+        .parent()
+        .ok_or_else(bad)?
+        .canonicalize()
+        .map_err(|_| bad())?;
+    let link = std::fs::symlink_metadata(file).is_ok_and(|m| m.file_type().is_symlink());
+    if !parent.starts_with(&base) || link {
+        return Err(bad());
+    }
+    Ok(())
+}
+
 fn dir(id: i64) -> std::path::PathBuf {
     let data = std::env::var("RDOCKR_DATA").unwrap_or_else(|_| "./data".into());
     std::path::Path::new(&data)
@@ -369,6 +386,7 @@ async fn update(
     }
     let file = dir(id).join(entry);
     if let Some(content) = &u.content {
+        check_inside(&dir(id), &file)?;
         std::fs::write(&file, content).map_err(internal)?;
     }
     if let Some(env) = u.env {
@@ -389,7 +407,7 @@ async fn update(
         )?)?;
         let env = super::swarm::env_pairs(&st["Env"])?;
         let name = st["Name"].as_str().unwrap_or_default();
-        super::swarm::stack_deploy(&socket, &file.to_string_lossy(), name, &env)
+        super::swarm::stack_deploy(&socket, &file.to_string_lossy(), name, &env, u.prune)
             .await
             .map_err(|e| {
                 err(
@@ -501,7 +519,7 @@ mod tests {
     async fn stack_access_follows_resource_controls() {
         let (app, admin, state) = app_with_admin_state(state(None)).await;
         let bob = create_user(&app, &admin, "bob", 2).await;
-        let bob_jwt = login_as(&app, "bob", PW).await;
+        let bob_jwt = login_as(&app, "bob", test_pw()).await;
         {
             let conn = state.db.lock().unwrap();
             let mut e = json!({"Name": "local", "Type": 1, "UserAccessPolicies": {bob.to_string(): {"RoleId": 0}},

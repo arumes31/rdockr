@@ -137,9 +137,14 @@ pub fn issue_token(s: &AppState, user: &Value) -> ApiResult<String> {
         .map_err(internal)
 }
 
-pub fn session_cookie(conn: &db::Db, jwt: &str, secs: u64) -> ApiResult<String> {
+/// `"; Secure"` when ForceSecureCookies is on, else empty.
+pub fn secure_flag(conn: &db::Db) -> ApiResult<&'static str> {
     let secure = settings::load(conn)?["ForceSecureCookies"] == true;
-    let flag = if secure { "; Secure" } else { "" };
+    Ok(if secure { "; Secure" } else { "" })
+}
+
+pub fn session_cookie(conn: &db::Db, jwt: &str, secs: u64) -> ApiResult<String> {
+    let flag = secure_flag(conn)?;
     Ok(format!(
         "{COOKIE}={jwt}; Path=/; HttpOnly; SameSite=Strict; Max-Age={secs}{flag}"
     ))
@@ -202,9 +207,10 @@ async fn logout(State(s): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(c) = decode(&s, &headers) {
         super::activity::record(&s, &c.username, "logout", "/api/auth/logout", 204);
         let mut r = s.revoked.lock().unwrap();
-        // Expired tokens fail validation anyway, so their ids can go.
+        // Expired tokens fail validation anyway, so their ids can go once past the leeway.
         let now = now_secs();
-        r.retain(|_, exp| *exp > now);
+        let leeway = Validation::new(Algorithm::HS384).leeway;
+        r.retain(|_, exp| exp.saturating_add(leeway) >= now);
         r.insert(c.jti, c.exp);
     }
     let cookie = format!("{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
@@ -301,10 +307,10 @@ mod tests {
     async fn password_change_revokes_old_tokens() {
         let (app, admin) = app_with_admin().await;
         let bob = create_user(&app, &admin, "bob", 2).await;
-        let old = login_as(&app, "bob", PW).await;
-        let np = "anotherlongpassword1";
+        let old = login_as(&app, "bob", test_pw()).await;
+        let np = &format!("{}-new", test_pw());
         let url = format!("/api/users/{bob}/passwd");
-        let body = json!({"Password": PW, "NewPassword": np});
+        let body = json!({"Password": test_pw(), "NewPassword": np});
         assert_eq!(
             call(&app, "PUT", &url, Some(&old), body).await.0,
             StatusCode::NO_CONTENT

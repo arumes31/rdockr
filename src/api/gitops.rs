@@ -30,7 +30,10 @@ static LOCKS: LazyLock<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> =
 
 /// The per-stack lock; hold it across any change to a stack's files, record or deployment.
 pub(super) fn stack_lock(id: i64) -> Arc<tokio::sync::Mutex<()>> {
-    LOCKS.lock().unwrap().entry(id).or_default().clone()
+    let mut m = LOCKS.lock().unwrap();
+    // Drop locks nobody holds, so the map doesn't grow with every stack id ever seen.
+    m.retain(|_, l| Arc::strong_count(l) > 1);
+    m.entry(id).or_default().clone()
 }
 
 pub const BUCKET: &str = "stacks";
@@ -296,7 +299,8 @@ pub(super) fn stack_env(cmd: &mut Command, dir: &FsPath, env: &Value) -> ApiResu
     let f = EnvFile(dir.join(format!("stack-{}.env", uuid::Uuid::new_v4().simple())));
     write_env_file(&f.0, env)?;
     for p in env.as_array().into_iter().flatten() {
-        if let Some(name) = p["name"].as_str() {
+        // Keep PATH: the command itself still has to be found.
+        if let Some(name) = p["name"].as_str().filter(|n| *n != "PATH") {
             cmd.env_remove(name);
         }
     }

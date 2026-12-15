@@ -199,7 +199,7 @@ mod tests {
         assert_eq!(st, StatusCode::NOT_FOUND);
         // The role comes from the database: a demoted admin's token no longer opens a console.
         let id = create_user(&app, &jwt, "ex", 1).await;
-        let ex = login_as(&app, "ex", PW).await;
+        let ex = login_as(&app, "ex", test_pw()).await;
         let (st, _) = call(
             &app,
             "PUT",

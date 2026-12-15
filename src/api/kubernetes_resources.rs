@@ -1381,7 +1381,7 @@ mod handler_tests {
         .unwrap();
         let (app, admin, _) = app_with_admin_state(st).await;
         create_user(&app, &admin, "bob", 2).await;
-        let bob = login_as(&app, "bob", PW).await;
+        let bob = login_as(&app, "bob", test_pw()).await;
         let body = json!({"default": ["web"]});
         // No access to the environment: 403 before the cluster is touched.
         let (code, v) = call(
