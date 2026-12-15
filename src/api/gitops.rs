@@ -440,6 +440,15 @@ async fn create(
     let id = {
         let mut stored = public(stack.clone());
         let conn = s.db.lock().unwrap();
+        // Checked again under the lock: a create with the same name may have won during the clone.
+        let taken = db::list(&conn, BUCKET)?
+            .iter()
+            .any(|x| x["Name"] == name.as_str() && x["EndpointId"] == q.endpoint_id);
+        if taken {
+            let _ = std::fs::remove_dir_all(&tmp);
+            let m = "A stack with this name already exists";
+            return Err(err(StatusCode::CONFLICT, m, m));
+        }
         let id = db::insert(&conn, BUCKET, &mut stored)?;
         stack["Id"] = id.into();
         id
