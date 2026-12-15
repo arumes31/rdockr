@@ -306,7 +306,7 @@ async fn create(
     if content.trim().is_empty() {
         return Err(bad_request("Invalid stack file content"));
     }
-    endpoints::load(&s, endpoint_id)?;
+    super::gitops::ensure_new_project(&endpoints::load(&s, endpoint_id)?, &name).await?;
     let mut st = json!({
         "Name": name, "Type": 2, "EndpointId": endpoint_id, "SwarmId": "", "EntryPoint": ENTRY,
         "Env": env, "ResourceControl": null, "Status": ACTIVE, "DeploymentStartStatus": 0,
@@ -331,7 +331,17 @@ async fn create(
     }
     .await;
     if let Err(e) = deployed {
-        // A stack that failed its first deploy is not kept.
+        // A stack that failed its first deploy is not kept, nor are the containers it made.
+        let removed = !d.join(ENTRY).exists()
+            || compose(&s, &st, &["down", "--remove-orphans"])
+                .await
+                .is_ok();
+        if !removed {
+            // Keep it, inactive, so its containers can still be removed through the stack.
+            st["Status"] = INACTIVE.into();
+            save(&s, &st)?;
+            return Err(e);
+        }
         let _ = std::fs::remove_dir_all(&d);
         db::delete(&s.db.lock().unwrap(), BUCKET, id)?;
         return Err(e);

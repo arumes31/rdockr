@@ -45,7 +45,7 @@ pub fn router(state: AppState, public_dir: &str) -> Router {
         .merge(kubernetes::open_routes())
         .merge(backup::open_routes())
         .merge(edge::routes())
-        .merge(gitops::open_routes());
+        .merge(detached(gitops::open_routes()));
     let authed = Router::new()
         .merge(users::routes())
         .merge(endpoints::routes())
@@ -100,3 +100,46 @@ async fn default_json(mut req: axum::extract::Request) -> axum::extract::Request
 
 #[cfg(test)]
 pub mod testutil;
+
+/// Runs each handler in its own task, like `activity::track` does for logged-in writes: a deploy
+/// can take minutes, and a client that gives up must not kill compose half-way.
+fn detached(r: Router<AppState>) -> Router<AppState> {
+    r.route_layer(middleware::from_fn(
+        |req: axum::extract::Request, next: middleware::Next| async move {
+            tokio::spawn(next.run(req)).await.unwrap_or_else(|_| {
+                axum::response::IntoResponse::into_response(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                )
+            })
+        },
+    ))
+}
+
+#[cfg(test)]
+mod detached_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tower::ServiceExt;
+
+    static DONE: AtomicBool = AtomicBool::new(false);
+
+    #[tokio::test]
+    async fn handler_finishes_after_the_client_gives_up() {
+        let app = detached(Router::new().route(
+            "/slow",
+            axum::routing::post(|| async {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                DONE.store(true, Ordering::SeqCst);
+            }),
+        ))
+        .with_state(testutil::state(None));
+        let req = axum::http::Request::post("/slow")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        // The client drops the request after 20 ms, long before the handler is done.
+        let gave_up = tokio::time::timeout(std::time::Duration::from_millis(20), app.oneshot(req));
+        assert!(gave_up.await.is_err());
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(DONE.load(Ordering::SeqCst));
+    }
+}

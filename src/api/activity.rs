@@ -6,9 +6,9 @@ use crate::{AppState, db};
 use axum::{
     Extension, Json, Router,
     extract::{Request, State},
-    http::Method,
+    http::{Method, StatusCode},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
     routing::get,
 };
 use serde_json::{Value, json};
@@ -49,6 +49,8 @@ pub fn record(s: &AppState, username: &str, action: &str, path: &str, status: u1
 }
 
 /// Middleware inside `require_auth`: logs non-GET calls once they have an answer.
+/// Writes run in their own task: a deploy can take minutes, and a client or proxy that gives up
+/// must not cancel it half-way (killing compose) or lose its audit line.
 pub async fn track(State(s): State<AppState>, req: Request, next: Next) -> Response {
     let m = req.method().clone();
     if [Method::GET, Method::HEAD, Method::OPTIONS].contains(&m) {
@@ -56,15 +58,14 @@ pub async fn track(State(s): State<AppState>, req: Request, next: Next) -> Respo
     }
     let user = req.extensions().get::<Claims>().map(|c| c.username.clone());
     let path = req.uri().path().to_string();
-    let res = next.run(req).await;
-    record(
-        &s,
-        &user.unwrap_or_default(),
-        m.as_str(),
-        &path,
-        res.status().as_u16(),
-    );
-    res
+    tokio::spawn(async move {
+        let res = next.run(req).await;
+        let status = res.status().as_u16();
+        record(&s, &user.unwrap_or_default(), m.as_str(), &path, status);
+        res
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn list(
