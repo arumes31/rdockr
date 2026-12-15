@@ -308,6 +308,8 @@ pub fn granted_namespaces(
                 || teams.iter().any(|t| has(p, "TeamAccessPolicies", *t))
         })
         .map(|(ns, _)| ns.clone())
+        // System namespaces are never bound: `edit` there would escalate to the cluster.
+        .filter(|ns| !SYSTEM_NAMESPACES.contains(&ns.as_str()))
         .collect();
     if !restrict {
         out.insert("default".into());
@@ -622,6 +624,7 @@ mod tests {
             "dev": {"UserAccessPolicies": {"2": {"RoleId": 0}}, "TeamAccessPolicies": {}},
             "ops": {"UserAccessPolicies": {}, "TeamAccessPolicies": {"7": {"RoleId": 0}}},
             "prod": {"UserAccessPolicies": {"3": {"RoleId": 0}}},
+            "rdockr": {"UserAccessPolicies": {"2": {"RoleId": 0}}},
         });
         let mut g: Vec<_> = granted_namespaces(&p, 2, &[7], false).into_iter().collect();
         g.sort();
