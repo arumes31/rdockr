@@ -133,6 +133,7 @@ async fn restore(
             return Err(bad_request("Cannot restore already initialized instance"));
         }
         load_database(&conn, &restored)?;
+        rebase_tls(&conn, &data)?;
         for e in std::fs::read_dir(&tmp).map_err(internal)? {
             let e = e.map_err(internal)?;
             if e.file_name() == DB_FILE {
@@ -168,6 +169,30 @@ fn load_database(conn: &db::Db, path: &Path) -> rusqlite::Result<()> {
     res
 }
 
+/// Points restored TLS file paths into this data directory: the backup stored absolute
+/// paths of the old one, which may differ (another `RDOCKR_DATA`).
+fn rebase_tls(conn: &db::Db, data: &Path) -> rusqlite::Result<()> {
+    for mut e in db::list(conn, super::endpoints::BUCKET)? {
+        let Some(id) = e["Id"].as_i64() else { continue };
+        let mut changed = false;
+        for key in ["TLSCACert", "TLSCert", "TLSKey"] {
+            let Some(name) = e["TLSConfig"][key]
+                .as_str()
+                .and_then(|p| Path::new(p).file_name())
+            else {
+                continue;
+            };
+            let path = data.join("tls").join(id.to_string()).join(name);
+            e["TLSConfig"][key] = path.to_string_lossy().into();
+            changed = true;
+        }
+        if changed {
+            db::put(conn, super::endpoints::BUCKET, id, &e)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,6 +224,24 @@ mod tests {
         assert!(users::admin_exists(&live).unwrap());
         assert_eq!(db::list(&live, "users").unwrap().len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restored_tls_paths_follow_the_data_dir() {
+        let conn = db::open(":memory:").unwrap();
+        let bucket = crate::api::endpoints::BUCKET;
+        let mut e =
+            json!({"TLSConfig": {"TLS": true, "TLSCACert": "/old/tls/9/ca.pem", "TLSKey": ""}});
+        let id = db::insert(&conn, bucket, &mut e).unwrap();
+        db::insert(&conn, bucket, &mut json!({"TLSConfig": {"TLS": false}})).unwrap();
+        rebase_tls(&conn, Path::new("/new")).unwrap();
+        let t = &db::get(&conn, bucket, id).unwrap().unwrap()["TLSConfig"];
+        let want = Path::new("/new")
+            .join("tls")
+            .join(id.to_string())
+            .join("ca.pem");
+        assert_eq!(t["TLSCACert"], want.to_string_lossy().as_ref());
+        assert_eq!(t["TLSKey"], "");
     }
 
     #[tokio::test]

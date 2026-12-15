@@ -604,7 +604,11 @@ async fn config(
         [one] => one["Name"].as_str().unwrap_or("").to_string(),
         _ => "kubeconfig".into(),
     };
-    let base = format!("{}-{suffix}", c.username);
+    // Quotes and control characters would break out of the quoted filename.
+    let base: String = format!("{}-{suffix}", c.username)
+        .chars()
+        .filter(|ch| !ch.is_control() && !matches!(ch, '"' | '\\'))
+        .collect();
     let yaml = headers
         .get(header::ACCEPT)
         .is_some_and(|a| a == "text/yaml");
@@ -614,7 +618,7 @@ async fn config(
                 (header::CONTENT_TYPE, "text/yaml".to_string()),
                 (
                     header::CONTENT_DISPOSITION,
-                    format!("attachment; {base}.yaml"),
+                    format!("attachment; filename=\"{base}.yaml\""),
                 ),
             ],
             to_yaml(&doc),
@@ -624,7 +628,7 @@ async fn config(
         (
             [(
                 header::CONTENT_DISPOSITION,
-                format!("attachment; {base}.json"),
+                format!("attachment; filename=\"{base}.json\""),
             )],
             Json(doc),
         )
