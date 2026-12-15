@@ -109,8 +109,26 @@ async fn update(
                 "Permission denied to make the resource control non-public",
             ));
         }
-        // Users may only grant access to themselves and to teams they belong to.
-        if p.users.iter().any(|u| *u != c.id) || p.teams.iter().any(|t| !teams.contains(t)) {
+        if rc["Public"] == true && !p.public {
+            return Err(denied(
+                "Permission denied to make the resource control non-public",
+            ));
+        }
+        // Users may keep existing entries and only add themselves and teams they belong to.
+        let ids = |list: &str, key: &str| -> Vec<i64> {
+            rc[list]
+                .as_array()
+                .map(|a| a.iter().filter_map(|e| e[key].as_i64()).collect())
+                .unwrap_or_default()
+        };
+        let (old_users, old_teams) = (ids("UserAccesses", "UserId"), ids("TeamAccesses", "TeamId"));
+        let added = p.users.iter().any(|u| *u != c.id && !old_users.contains(u))
+            || p.teams
+                .iter()
+                .any(|t| !teams.contains(t) && !old_teams.contains(t));
+        let removed = old_users.iter().any(|u| !p.users.contains(u))
+            || old_teams.iter().any(|t| !p.teams.contains(t));
+        if added || removed {
             return Err(denied("Permission denied to update the resource control"));
         }
     }
@@ -204,6 +222,26 @@ mod tests {
         )
         .await;
         assert_eq!((st, &rc2["Public"]), (StatusCode::OK, &json!(true)));
+        let (st, _) = call(&app, "PUT", &url, Some(&bt), json!({"Users": [bob]})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "users cannot turn Public off");
+        let both = json!({"Public": true, "Users": [bob, eve]});
+        assert_eq!(
+            call(&app, "PUT", &url, Some(&admin), both.clone()).await.0,
+            StatusCode::OK
+        );
+        let (st, _) = call(
+            &app,
+            "PUT",
+            &url,
+            Some(&bt),
+            json!({"Public": true, "Users": [bob]}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "users cannot remove others");
+        assert_eq!(
+            call(&app, "PUT", &url, Some(&bt), both).await.0,
+            StatusCode::OK
+        );
         assert_eq!(
             call(&app, "DELETE", &url, Some(&bt), json!({})).await.0,
             StatusCode::FORBIDDEN

@@ -157,6 +157,17 @@ pub async fn ldap_authenticate(l: &Value, username: &str, password: &str) -> Res
     Ok(ok)
 }
 
+/// The UI never gets the stored password back, so an empty one means "keep the stored one",
+/// but only for the stored server and reader: never send it to another URL or DN.
+fn keep_stored_password(l: &mut Value, stored: &Value) {
+    if s(l, "Password").is_empty()
+        && l["URL"] == stored["URL"]
+        && l["ReaderDN"] == stored["ReaderDN"]
+    {
+        l["Password"] = stored["Password"].clone();
+    }
+}
+
 async fn ldap_check(
     State(st): State<AppState>,
     Extension(c): Extension<Claims>,
@@ -167,11 +178,8 @@ async fn ldap_check(
     if !l.is_object() {
         l = json!({});
     }
-    // The UI never gets the stored password back, so an empty one means "keep the stored one".
-    if s(&l, "Password").is_empty() {
-        let stored = settings(&st.db.lock().unwrap())?;
-        l["Password"] = stored["LDAPSettings"]["Password"].clone();
-    }
+    let stored = settings(&st.db.lock().unwrap())?;
+    keep_stored_password(&mut l, &stored["LDAPSettings"]);
     let mut ldap = ldap_connect(&l).await.map_err(|e| {
         err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -270,6 +278,7 @@ async fn oauth_validate(
     let name = oauth_username(o, code)
         .await
         .map_err(|e| oauth_failed(&e))?;
+    let mut joined_team = false;
     let user = {
         let c = st.db.lock().unwrap();
         match users::by_name(&c, &name)? {
@@ -278,7 +287,8 @@ async fn oauth_validate(
                 let u = users::create(&c, &name, "", 2)?;
                 if let Some(team) = o["DefaultTeamID"].as_i64().filter(|t| *t != 0) {
                     let mut m = json!({"UserID": u["Id"], "TeamID": team, "Role": 2});
-                    db::insert(&c, "team_memberships", &mut m)?;
+                    db::insert(&c, super::access::MEMBERSHIPS, &mut m)?;
+                    joined_team = true;
                 }
                 u
             }
@@ -291,13 +301,15 @@ async fn oauth_validate(
             }
         }
     };
+    if joined_team {
+        super::kube_access::reconcile(&st, None, None);
+    }
     let jwt = auth::issue_token(&st, &user).map_err(|e| internal(e.details))?;
-    let secs = super::settings::session_secs(&st.db.lock().unwrap())?;
-    Ok((
-        [(header::SET_COOKIE, auth::session_cookie(&jwt, secs))],
-        Json(json!({ "jwt": jwt })),
-    )
-        .into_response())
+    let cookie = {
+        let c = st.db.lock().unwrap();
+        auth::session_cookie(&c, &jwt, super::settings::session_secs(&c)?)?
+    };
+    Ok(([(header::SET_COOKIE, cookie)], Json(json!({ "jwt": jwt }))).into_response())
 }
 
 #[cfg(test)]
@@ -456,6 +468,48 @@ mod tests {
         let jwt = login_as(&app, "alice", "alicepass12345").await;
         let (_, me) = call(&app, "GET", "/api/users/me", Some(&jwt), json!({})).await;
         assert_eq!(me["Role"], 2, "auto-created standard user");
+    }
+
+    #[test]
+    fn stored_password_only_for_same_server() {
+        let stored = json!({"URL":"h:389","ReaderDN":"cn=r","Password":"secret"});
+        let mut same = json!({"URL":"h:389","ReaderDN":"cn=r","Password":""});
+        keep_stored_password(&mut same, &stored);
+        assert_eq!(same["Password"], "secret");
+        for mut other in [
+            json!({"URL":"evil:389","ReaderDN":"cn=r","Password":""}),
+            json!({"URL":"h:389","ReaderDN":"cn=x","Password":""}),
+        ] {
+            keep_stored_password(&mut other, &stored);
+            assert_eq!(other["Password"], "", "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_default_team_membership() {
+        let base = mock_provider().await;
+        let st = state(None);
+        let settings = json!({"AuthenticationMethod": 3, "OAuthSettings": {
+            "ClientID":"cid","ClientSecret":"sec","AccessTokenURI": format!("{base}/token"),
+            "ResourceURI": format!("{base}/user"),"RedirectURI":"http://x","UserIdentifier":"login",
+            "OAuthAutoCreateUsers": true, "DefaultTeamID": 5}});
+        db::put(&st.db.lock().unwrap(), SETTINGS_BUCKET, 1, &settings).unwrap();
+        let app = crate::api::router(st.clone(), "/nonexistent");
+        let (s, _) = call(
+            &app,
+            "POST",
+            "/api/auth/oauth/validate",
+            None,
+            json!({"code":"good"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let ms = db::list(&st.db.lock().unwrap(), crate::api::access::MEMBERSHIPS).unwrap();
+        assert_eq!(ms.len(), 1);
+        assert_eq!(
+            (ms[0]["TeamID"].as_i64(), ms[0]["Role"].as_i64()),
+            (Some(5), Some(2))
+        );
     }
 
     #[tokio::test]

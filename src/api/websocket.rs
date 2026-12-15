@@ -48,7 +48,7 @@ fn engine_socket(s: &AppState, mut headers: HeaderMap, p: &Params) -> ApiResult<
             .map_err(|_| bad_request("Invalid token"))?;
         headers.insert(header::AUTHORIZATION, v);
     }
-    let c = auth::decode(s, &headers).ok_or_else(|| {
+    let c = auth::current(s, &headers).ok_or_else(|| {
         err(
             StatusCode::UNAUTHORIZED,
             "Unauthorized",
@@ -197,5 +197,26 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::NOT_FOUND);
+        // The role comes from the database: a demoted admin's token no longer opens a console.
+        let id = create_user(&app, &jwt, "ex", 1).await;
+        let ex = login_as(&app, "ex", PW).await;
+        let (st, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/users/{id}"),
+            Some(&jwt),
+            json!({"Role": 2}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = call_h(
+            &app,
+            "GET",
+            &format!("/api/websocket/exec?endpointId=1&id=..%2Fx&token={ex}"),
+            &ws,
+            json!({}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
     }
 }

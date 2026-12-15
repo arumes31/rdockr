@@ -260,6 +260,7 @@ async fn update(
     }
     if let Some(h) = new_hash {
         u["Password"] = h.into();
+        u["TokenIssueAt"] = super::now_secs().into();
     }
     if let Some(color) = p.theme.as_ref().and_then(|t| t.get("color")) {
         u["ThemeSettings"]["color"] = color.clone();
@@ -324,6 +325,7 @@ async fn passwd(
     let conn = s.db.lock().unwrap();
     let mut u = db::get(&conn, BUCKET, id)?.ok_or_else(user_not_found)?;
     u["Password"] = hash.into();
+    u["TokenIssueAt"] = super::now_secs().into();
     db::put(&conn, BUCKET, id, &u)?;
     Ok(StatusCode::NO_CONTENT)
 }
