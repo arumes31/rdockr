@@ -210,13 +210,8 @@ pub(super) async fn run(mut cmd: Command, what: &str, limit: Duration) -> ApiRes
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-/// Runs `docker compose up` for the stack against its environment.
-/// Kept as one function so it can be swapped for the shared stacks deployer.
-async fn deploy(stack: &Value, endpoint: &Value, pull: bool) -> ApiResult<()> {
-    let dir = PathBuf::from(stack["ProjectPath"].as_str().unwrap_or(""));
-    let mut cmd = Command::new("docker");
-    // Before the env() calls below, so a stack variable can't unset DOCKER_HOST and the like.
-    let env_file = stack_env(&mut cmd, &dir, &stack["Env"])?;
+/// Points `docker` at the environment's engine, TLS included.
+fn target(cmd: &mut Command, endpoint: &Value) {
     let url = endpoint["URL"].as_str().unwrap_or("");
     cmd.env("DOCKER_HOST", url);
     if url.starts_with("tcp://") && endpoint["TLSConfig"]["TLS"] == true {
@@ -226,6 +221,42 @@ async fn deploy(stack: &Value, endpoint: &Value, pull: bool) -> ApiResult<()> {
             cmd.env("DOCKER_TLS_VERIFY", "1");
         }
     }
+}
+
+/// A new stack must not take over a compose project that already has containers: a failed
+/// first deploy runs `down` on the project, which would remove them.
+pub(super) async fn ensure_new_project(endpoint: &Value, name: &str) -> ApiResult<()> {
+    let mut cmd = Command::new("docker");
+    target(&mut cmd, endpoint);
+    let label = format!("label=com.docker.compose.project={name}");
+    cmd.args(["ps", "-aq", "--filter", &label]);
+    if run(cmd, "Unable to list containers", GIT_TIMEOUT)
+        .await?
+        .trim()
+        .is_empty()
+    {
+        return Ok(());
+    }
+    let m = format!("Containers of a compose project named '{name}' already exist");
+    Err(err(StatusCode::CONFLICT, &m, &m))
+}
+
+/// Runs `docker compose up` for the stack against its environment.
+async fn deploy(stack: &Value, endpoint: &Value, pull: bool) -> ApiResult<()> {
+    let mut args = vec!["up", "-d", "--remove-orphans"];
+    if pull {
+        args.extend(["--pull", "always"]);
+    }
+    compose(stack, endpoint, &args).await
+}
+
+/// Runs `docker compose <args>` for the stack against its environment.
+async fn compose(stack: &Value, endpoint: &Value, args: &[&str]) -> ApiResult<()> {
+    let dir = PathBuf::from(stack["ProjectPath"].as_str().unwrap_or(""));
+    let mut cmd = Command::new("docker");
+    // Before target(), so a stack variable can't unset DOCKER_HOST and the like.
+    let env_file = stack_env(&mut cmd, &dir, &stack["Env"])?;
+    target(&mut cmd, endpoint);
     cmd.current_dir(&dir)
         .args(["compose", "-p", stack["Name"].as_str().unwrap_or("")])
         .arg("--env-file")
@@ -235,10 +266,7 @@ async fn deploy(stack: &Value, endpoint: &Value, pull: bool) -> ApiResult<()> {
     for f in files.filter_map(Value::as_str) {
         cmd.arg("-f").arg(dir.join(f));
     }
-    cmd.args(["up", "-d", "--remove-orphans"]);
-    if pull {
-        cmd.args(["--pull", "always"]);
-    }
+    cmd.args(args);
     run(cmd, "Failed to deploy a stack", DEPLOY_TIMEOUT)
         .await
         .map(drop)
@@ -389,7 +417,11 @@ async fn create(
     let tmp = data
         .join("compose")
         .join(format!(".clone-{}", uuid::Uuid::new_v4().simple()));
-    let hash = match clone(&git, &tmp).await {
+    let cloned = match clone(&git, &tmp).await {
+        Ok(h) => ensure_new_project(&endpoint, &name).await.map(|()| h),
+        Err(e) => Err(e),
+    };
+    let hash = match cloned {
         Ok(h) => h,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&tmp);
@@ -422,7 +454,7 @@ async fn create(
     };
     if res.is_err() {
         // Best effort: don't leave the containers of a half-done deploy behind.
-        let _ = super::stacks::compose(&s, &stack, &["down", "--remove-orphans"]).await;
+        let _ = compose(&stack, &endpoint, &["down", "--remove-orphans"]).await;
     }
     let conn = s.db.lock().unwrap();
     if let Err(e) = res {

@@ -50,16 +50,16 @@ pub fn router(state: AppState, public_dir: &str) -> Router {
         .merge(users::routes())
         .merge(endpoints::routes())
         .merge(docker::routes())
-        .merge(detached(swarm::routes()))
+        .merge(swarm::routes())
         .merge(extauth::routes())
-        .merge(detached(stacks::routes()))
+        .merge(stacks::routes())
         .merge(stubs::routes())
         .merge(registries::routes())
         .merge(endpoint_groups::routes())
         .merge(tags::routes())
         .merge(templates::routes())
         .merge(backup::routes())
-        .merge(detached(gitops::routes()))
+        .merge(gitops::routes())
         .merge(kubernetes::routes())
         .merge(kubernetes_resources::routes())
         .merge(kubernetes_write::routes())
@@ -101,8 +101,8 @@ async fn default_json(mut req: axum::extract::Request) -> axum::extract::Request
 #[cfg(test)]
 pub mod testutil;
 
-/// Runs each handler in its own task. Deploys can take minutes; without this, a client or proxy
-/// that gives up drops the handler mid-way, kills compose and skips the status/cleanup writes.
+/// Runs each handler in its own task, like `activity::track` does for logged-in writes: a deploy
+/// can take minutes, and a client that gives up must not kill compose half-way.
 fn detached(r: Router<AppState>) -> Router<AppState> {
     r.route_layer(middleware::from_fn(
         |req: axum::extract::Request, next: middleware::Next| async move {

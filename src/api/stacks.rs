@@ -133,7 +133,7 @@ fn compose_files(st: &Value) -> impl Iterator<Item = &str> {
 }
 
 /// Runs `docker compose <args>` for this stack against its environment's engine.
-pub(super) async fn compose(s: &AppState, st: &Value, args: &[&str]) -> ApiResult<()> {
+async fn compose(s: &AppState, st: &Value, args: &[&str]) -> ApiResult<()> {
     let socket = socket_of(&endpoints::load(s, st["EndpointId"].as_i64().unwrap_or(0))?)?;
     let d = dir(st["Id"].as_i64().unwrap_or_default());
     let name = st["Name"].as_str().unwrap_or_default();
@@ -306,7 +306,7 @@ async fn create(
     if content.trim().is_empty() {
         return Err(bad_request("Invalid stack file content"));
     }
-    endpoints::load(&s, endpoint_id)?;
+    super::gitops::ensure_new_project(&endpoints::load(&s, endpoint_id)?, &name).await?;
     let mut st = json!({
         "Name": name, "Type": 2, "EndpointId": endpoint_id, "SwarmId": "", "EntryPoint": ENTRY,
         "Env": env, "ResourceControl": null, "Status": ACTIVE, "DeploymentStartStatus": 0,
