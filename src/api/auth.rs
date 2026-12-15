@@ -44,8 +44,21 @@ async fn admin_check(State(s): State<AppState>) -> ApiResult<StatusCode> {
     }
 }
 
-pub fn hash_password(p: &str) -> ApiResult<String> {
-    bcrypt::hash(p, bcrypt::DEFAULT_COST).map_err(internal)
+/// bcrypt is slow: run it off the async runtime.
+pub async fn hash_password(p: &str) -> ApiResult<String> {
+    let p = p.to_string();
+    tokio::task::spawn_blocking(move || bcrypt::hash(p, bcrypt::DEFAULT_COST))
+        .await
+        .map_err(internal)?
+        .map_err(internal)
+}
+
+/// `bcrypt::verify` off the async runtime; any error counts as a mismatch.
+pub async fn verify_password(p: &str, hash: &str) -> bool {
+    let (p, hash) = (p.to_string(), hash.to_string());
+    tokio::task::spawn_blocking(move || bcrypt::verify(p, &hash).unwrap_or(false))
+        .await
+        .unwrap_or(false)
 }
 
 /// Checks `p` against the configured `InternalAuthSettings.RequiredPasswordLength`.
@@ -87,7 +100,7 @@ async fn admin_init(
         return Err(bad_request("Invalid username"));
     }
     check_password_rules(&s.db.lock().unwrap(), &c.password)?;
-    let hash = hash_password(&c.password)?;
+    let hash = hash_password(&c.password).await?;
     let conn = s.db.lock().unwrap();
     // Checked under the same lock as the insert, so two racing inits cannot both win.
     if users::admin_exists(&conn)? {
@@ -101,7 +114,7 @@ async fn admin_init(
     Ok(Json(users::public(user)))
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -168,7 +181,7 @@ async fn login_inner(s: &AppState, c: &Credentials) -> ApiResult<Response> {
         let hash = user.as_ref().map_or(DUMMY.as_str(), |u| {
             u["Password"].as_str().unwrap_or_default()
         });
-        let ok = bcrypt::verify(&c.password, hash).unwrap_or(false);
+        let ok = verify_password(&c.password, hash).await;
         match user {
             Some(u) if ok => u,
             _ => return Err(bad()),
@@ -188,7 +201,11 @@ async fn logout(State(s): State<AppState>, headers: HeaderMap) -> Response {
     // Revoke the token server-side too, so a copied token stops working at logout.
     if let Some(c) = decode(&s, &headers) {
         super::activity::record(&s, &c.username, "logout", "/api/auth/logout", 204);
-        s.revoked.lock().unwrap().insert(c.jti);
+        let mut r = s.revoked.lock().unwrap();
+        // Expired tokens fail validation anyway, so their ids can go.
+        let now = now_secs();
+        r.retain(|_, exp| *exp > now);
+        r.insert(c.jti, c.exp);
     }
     let cookie = format!("{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
     ([(header::SET_COOKIE, cookie)], StatusCode::NO_CONTENT).into_response()
@@ -222,7 +239,7 @@ pub fn decode(s: &AppState, headers: &HeaderMap) -> Option<Claims> {
         .and_then(|k| jsonwebtoken::decode::<Claims>(&t, &k, &Validation::new(Algorithm::HS384)))
         .ok()?
         .claims;
-    (!s.revoked.lock().unwrap().contains(&c.jti)).then_some(c)
+    (!s.revoked.lock().unwrap().contains_key(&c.jti)).then_some(c)
 }
 
 /// `decode` plus the stored user: the role comes from the database, so a demotion or deletion

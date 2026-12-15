@@ -24,7 +24,8 @@ async fn public_settings(State(s): State<AppState>) -> super::ApiResult<Json<Val
         "GlobalDeploymentOptions": { "hideStacksFunctionality": false },
         "EnableEdgeComputeFeatures": false,
         "Features": { "hsts": false },
-        "OAuthLoginURI": "",
+        // Set only with OAuth on: the UI shows its OAuth login button then.
+        "OAuthLoginURI": if st["AuthenticationMethod"] == 3 { "/api/auth/oauth/login" } else { "" },
         "OAuthLogoutURI": "",
         "KubeconfigExpiry": "0",
         "TeamSync": false,

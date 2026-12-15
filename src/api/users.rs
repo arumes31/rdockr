@@ -141,7 +141,7 @@ async fn create_handler(
     check_role(p.role)?;
     auth::check_password_rules(&s.db.lock().unwrap(), &p.password)
         .map_err(|_| weak_password("Password does not meet the requirements"))?;
-    let hash = auth::hash_password(&p.password)?;
+    let hash = auth::hash_password(&p.password).await?;
     create(&s.db.lock().unwrap(), &p.username, &hash, p.role)
         .map(public)
         .map(Json)
@@ -211,8 +211,7 @@ async fn update(
         // Admins reset other users' passwords; everyone else proves the current one.
         if !(c.is_admin() && c.id != id) {
             let current = p.password.as_deref().unwrap_or("");
-            if !bcrypt::verify(current, stored["Password"].as_str().unwrap_or("")).unwrap_or(false)
-            {
+            if !auth::verify_password(current, stored["Password"].as_str().unwrap_or("")).await {
                 return Err(wrong_password(
                     "Current password doesn't match. Password left unchanged",
                 ));
@@ -220,7 +219,7 @@ async fn update(
         }
         auth::check_password_rules(&s.db.lock().unwrap(), np)
             .map_err(|_| weak_password("Password does not meet the requirements"))?;
-        new_hash = Some(auth::hash_password(np)?);
+        new_hash = Some(auth::hash_password(np).await?);
     } else if p.password.as_deref().is_some_and(|p| !p.is_empty()) {
         return Err(err(
             StatusCode::BAD_REQUEST,
@@ -316,12 +315,12 @@ async fn passwd(
         return Err(update_denied());
     }
     let u = db::get(&s.db.lock().unwrap(), BUCKET, id)?.ok_or_else(user_not_found)?;
-    if !bcrypt::verify(&p.password, u["Password"].as_str().unwrap_or("")).unwrap_or(false) {
+    if !auth::verify_password(&p.password, u["Password"].as_str().unwrap_or("")).await {
         return Err(wrong_password("Current password doesn't match"));
     }
     auth::check_password_rules(&s.db.lock().unwrap(), &p.new_password)
         .map_err(|_| weak_password("Password does not meet the minimum strength requirements"))?;
-    let hash = auth::hash_password(&p.new_password)?;
+    let hash = auth::hash_password(&p.new_password).await?;
     let conn = s.db.lock().unwrap();
     let mut u = db::get(&conn, BUCKET, id)?.ok_or_else(user_not_found)?;
     u["Password"] = hash.into();
