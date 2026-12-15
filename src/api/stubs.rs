@@ -44,12 +44,16 @@ async fn nodes() -> Json<Value> {
 }
 
 async fn summary(State(s): State<AppState>) -> ApiResult<Json<Value>> {
-    let n = db::list(&s.db.lock().unwrap(), endpoints::BUCKET)?.len();
+    let eps = db::list(&s.db.lock().unwrap(), endpoints::BUCKET)?;
+    let n = eps.len();
+    // Status 1 = up, 2 = down (set by the snapshot loop); anything else counts as neither.
+    let up = eps.iter().filter(|e| e["Status"] == 1).count();
+    let down = eps.iter().filter(|e| e["Status"] == 2).count();
     Ok(Json(json!({
-        "total": n, "up": n, "down": 0, "outdated": 0, "unassigned": n,
+        "total": n, "up": up, "down": down, "outdated": 0, "unassigned": n,
         "byGroup": [{ "groupID": 1, "groupName": "Unassigned", "count": n }],
         "byPlatformType": { "docker": n, "kubernetes": 0, "azure": 0, "podman": 0 },
-        "byHealth": { "down": 0, "outdated": 0, "up": n, "heartbeat": 0 }
+        "byHealth": { "down": down, "outdated": 0, "up": up, "heartbeat": 0 }
     })))
 }
 
@@ -78,5 +82,6 @@ mod tests {
         }
         let (_, s) = call(&app, "GET", "/api/endpoints/summary", Some(&jwt), json!({})).await;
         assert_eq!(s["total"], 1);
+        assert_eq!((s["up"].as_i64(), s["down"].as_i64()), (Some(1), Some(0)));
     }
 }

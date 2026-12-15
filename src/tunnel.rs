@@ -344,7 +344,10 @@ impl russh::server::Handler for Agent {
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         let t = TUNNELS.lock().unwrap();
-        match t.values().find(|x| x.user == user && x.pass == password) {
+        match t.values().find(|x| {
+            let u = crate::api::auth::constant_time_eq(x.user.as_bytes(), user.as_bytes());
+            u & crate::api::auth::constant_time_eq(x.pass.as_bytes(), password.as_bytes())
+        }) {
             Some(x) => {
                 self.port = x.port;
                 Ok(Auth::Accept)

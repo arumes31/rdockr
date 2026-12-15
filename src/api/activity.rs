@@ -21,7 +21,13 @@ pub fn routes() -> Router<AppState> {
     Router::new().route("/api/rdockr/activity", get(list))
 }
 
+/// The first 128 chars of `s`, so a huge username or path cannot bloat the log.
+fn cap(s: &str) -> &str {
+    s.char_indices().nth(128).map_or(s, |(i, _)| &s[..i])
+}
+
 pub fn record(s: &AppState, username: &str, action: &str, path: &str, status: u16) {
+    let (username, path) = (cap(username), cap(path));
     let mut e = json!({ "Timestamp": now_secs(), "Username": username, "Action": action,
         "Path": path, "Status": status });
     let conn = s.db.lock().unwrap();
@@ -130,5 +136,12 @@ mod tests {
         assert!(!rows.iter().any(|r| r.contains("GET")), "{rows:?}");
         assert!(!log.to_string().contains("wrong-password") && !log.to_string().contains(PW));
         assert!(log[0]["Id"].as_i64() > log[1]["Id"].as_i64());
+    }
+
+    #[test]
+    fn cap_is_char_safe() {
+        assert_eq!(super::cap("abc"), "abc");
+        let long = "é".repeat(200);
+        assert_eq!(super::cap(&long).chars().count(), 128);
     }
 }
