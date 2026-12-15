@@ -124,7 +124,8 @@ jobs:
           refs=()
           for d in *; do refs+=("$IMAGE@sha256:$d"); done
           docker buildx imagetools create "${tags[@]}" "${refs[@]}"
-          tag=$(jq -r '.tags[0]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          # The commit's own sha- tag: edge and version tags can be moved by another run meanwhile.
+          tag=$(jq -r '.tags[] | select(test(":sha-"))' <<< "$DOCKER_METADATA_OUTPUT_JSON")
           echo "digest=$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest}}' | jq -r .digest)" >> "$GITHUB_OUTPUT"
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
