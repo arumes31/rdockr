@@ -119,9 +119,8 @@ async fn compose(s: &AppState, st: &Value, args: &[&str]) -> ApiResult<()> {
     let d = dir(st["Id"].as_i64().unwrap_or_default());
     let name = st["Name"].as_str().unwrap_or_default();
     // Stack variables go through an env file so they can't override PATH, LD_PRELOAD etc.
-    let env_file = d.join("stack.env");
-    super::gitops::write_env_file(&env_file, &st["Env"])?;
     let mut cmd = tokio::process::Command::new("docker");
+    let env_file = super::gitops::stack_env(&mut cmd, &d, &st["Env"])?;
     cmd.arg("-H")
         .arg(format!("unix://{socket}"))
         .arg("compose")
@@ -130,7 +129,7 @@ async fn compose(s: &AppState, st: &Value, args: &[&str]) -> ApiResult<()> {
         .arg("--project-directory")
         .arg(&d)
         .arg("--env-file")
-        .arg(&env_file)
+        .arg(&env_file.0)
         .args(compose_files(st).flat_map(|f| ["-f".into(), d.join(f)]))
         .args(args);
     super::gitops::run(
@@ -284,6 +283,7 @@ async fn create(
     let endpoint_id =
         endpoint_id.ok_or_else(|| bad_request("Invalid query parameter: endpointId"))?;
     let name = normalize_name(name)?;
+    super::gitops::validate_env(&env)?;
     if content.trim().is_empty() {
         return Err(bad_request("Invalid stack file content"));
     }
@@ -352,6 +352,9 @@ async fn update(
 ) -> ApiResult<Json<Value>> {
     require_admin(&c)?;
     let mut st = load_for(&s, &c, id)?;
+    if let Some(env) = &u.env {
+        super::gitops::validate_env(env)?;
+    }
     if let Some(content) = &u.content {
         std::fs::write(dir(id).join(ENTRY), content).map_err(internal)?;
     }

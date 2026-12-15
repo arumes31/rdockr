@@ -17,6 +17,7 @@ use russh::keys::ssh_key::private::{EcdsaKeypair, KeypairData};
 use russh::server::{Auth, Handle, Session};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -33,6 +34,8 @@ struct Tunnel {
     /// Encrypted once: the nonce is random, a new one per poll would change the poll ETag.
     credentials: String,
     last: Instant,
+    /// Proxied streams open right now: a tunnel in use never idles out.
+    active: Arc<AtomicUsize>,
     /// The agent session (and its reverse-port listener), ended when the tunnel goes away.
     session: Option<(Handle, tokio::task::AbortHandle)>,
 }
@@ -59,6 +62,12 @@ impl Drop for Tunnel {
 /// Drops the tunnel of a deleted environment: its credentials stop working and its listener stops.
 pub fn close(id: i64) {
     TUNNELS.lock().unwrap().remove(&id);
+}
+
+impl Tunnel {
+    fn expired(&self) -> bool {
+        self.last.elapsed() >= ACTIVE_TIMEOUT && self.active.load(Ordering::SeqCst) == 0
+    }
 }
 
 struct Keys {
@@ -156,7 +165,7 @@ fn encrypt(data: &[u8], key: &str) -> Vec<u8> {
 pub fn status(id: i64) -> (&'static str, u16, String) {
     let mut t = TUNNELS.lock().unwrap();
     match t.get(&id) {
-        Some(x) if x.last.elapsed() < ACTIVE_TIMEOUT => ("REQUIRED", x.port, x.credentials.clone()),
+        Some(x) if !x.expired() => ("REQUIRED", x.port, x.credentials.clone()),
         Some(_) => {
             t.remove(&id);
             ("IDLE", 0, String::new())
@@ -184,7 +193,7 @@ fn open(e: &Value) -> Result<u16, String> {
         return Err("cannot open a tunnel for an invalid environment".into());
     }
     let mut t = TUNNELS.lock().unwrap();
-    t.retain(|_, x| x.last.elapsed() < ACTIVE_TIMEOUT);
+    t.retain(|_, x| !x.expired());
     if let Some(x) = t.get_mut(&id) {
         x.last = Instant::now();
         return Ok(x.port);
@@ -201,6 +210,7 @@ fn open(e: &Value) -> Result<u16, String> {
             pass,
             credentials,
             last: Instant::now(),
+            active: Default::default(),
             session: None,
         },
     );
@@ -359,15 +369,16 @@ impl russh::server::Handler for Agent {
                 let Ok(l) = tokio::net::TcpListener::bind(("127.0.0.1", self.port)).await else {
                     return Ok(false);
                 };
-                let handle = session.handle();
-                let task = tokio::spawn(serve(l, handle.clone(), remote)).abort_handle();
-                self.listener = Some(task.clone());
                 let mut t = TUNNELS.lock().unwrap();
-                match t.values_mut().find(|x| x.port == self.port) {
-                    Some(x) => x.session = Some((handle, task)),
-                    // The tunnel closed while the agent connected.
-                    None => task.abort(),
-                }
+                // The tunnel closed while the agent connected.
+                let Some(x) = t.values_mut().find(|x| x.port == self.port) else {
+                    return Ok(false);
+                };
+                let handle = session.handle();
+                let task = tokio::spawn(serve(l, handle.clone(), remote, x.active.clone()));
+                let task = task.abort_handle();
+                self.listener = Some(task.clone());
+                x.session = Some((handle, task));
                 Ok(true)
             }
             _ => Ok(false),
@@ -375,16 +386,23 @@ impl russh::server::Handler for Agent {
     }
 }
 
-async fn serve(l: tokio::net::TcpListener, handle: Handle, remote: String) {
+async fn serve(
+    l: tokio::net::TcpListener,
+    handle: Handle,
+    remote: String,
+    active: Arc<AtomicUsize>,
+) {
     while let Ok((mut tcp, _)) = l.accept().await {
-        let (handle, remote) = (handle.clone(), remote.clone());
+        let (handle, remote, active) = (handle.clone(), remote.clone(), active.clone());
         tokio::spawn(async move {
             if let Ok(ch) = handle
                 .channel_open_custom("chisel".into(), remote.into_bytes())
                 .await
             {
                 let mut s = ch.into_stream();
+                active.fetch_add(1, Ordering::SeqCst);
                 let _ = tokio::io::copy_bidirectional(&mut tcp, &mut s).await;
+                active.fetch_sub(1, Ordering::SeqCst);
             }
         });
     }
@@ -393,6 +411,22 @@ async fn serve(l: tokio::net::TcpListener, handle: Handle, remote: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_stream_keeps_tunnel_alive() {
+        let x = Tunnel {
+            port: 1,
+            user: String::new(),
+            pass: String::new(),
+            credentials: String::new(),
+            last: Instant::now() - ACTIVE_TIMEOUT,
+            active: Default::default(),
+            session: None,
+        };
+        assert!(x.expired());
+        x.active.fetch_add(1, Ordering::SeqCst);
+        assert!(!x.expired());
+    }
 
     #[test]
     fn credentials_decrypt_like_the_agent() {

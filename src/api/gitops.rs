@@ -205,6 +205,8 @@ pub(super) async fn run(mut cmd: Command, what: &str, limit: Duration) -> ApiRes
 async fn deploy(stack: &Value, endpoint: &Value, pull: bool) -> ApiResult<()> {
     let dir = PathBuf::from(stack["ProjectPath"].as_str().unwrap_or(""));
     let mut cmd = Command::new("docker");
+    // Before the env() calls below, so a stack variable can't unset DOCKER_HOST and the like.
+    let env_file = stack_env(&mut cmd, &dir, &stack["Env"])?;
     let url = endpoint["URL"].as_str().unwrap_or("");
     cmd.env("DOCKER_HOST", url);
     if url.starts_with("tcp://") && endpoint["TLSConfig"]["TLS"] == true {
@@ -214,14 +216,10 @@ async fn deploy(stack: &Value, endpoint: &Value, pull: bool) -> ApiResult<()> {
             cmd.env("DOCKER_TLS_VERIFY", "1");
         }
     }
-    // Stack variables go through an env file (`stack.env`), so they feed compose
-    // interpolation without overriding DOCKER_HOST, PATH or the like for the process.
-    let env_file = dir.join("stack.env");
-    write_env_file(&env_file, &stack["Env"])?;
     cmd.current_dir(&dir)
         .args(["compose", "-p", stack["Name"].as_str().unwrap_or("")])
         .arg("--env-file")
-        .arg(&env_file);
+        .arg(&env_file.0);
     let files = std::iter::once(&stack["EntryPoint"])
         .chain(stack["AdditionalFiles"].as_array().into_iter().flatten());
     for f in files.filter_map(Value::as_str) {
@@ -236,9 +234,8 @@ async fn deploy(stack: &Value, endpoint: &Value, pull: bool) -> ApiResult<()> {
         .map(drop)
 }
 
-/// Writes the stack `Env` as a compose env file; rejects entries that would break its lines.
-pub(super) fn write_env_file(path: &FsPath, env: &Value) -> ApiResult<()> {
-    let mut out = String::new();
+/// Rejects stack `Env` entries that would break the env file's lines.
+pub(super) fn validate_env(env: &Value) -> ApiResult<()> {
     for p in env.as_array().into_iter().flatten() {
         let Some(name) = p["name"].as_str() else {
             continue;
@@ -250,9 +247,55 @@ pub(super) fn write_env_file(path: &FsPath, env: &Value) -> ApiResult<()> {
                 name.escape_debug()
             )));
         }
-        out.push_str(&format!("{name}={value}\n"));
+    }
+    Ok(())
+}
+
+/// Writes the stack `Env` as a compose env file, quoted so `#`, spaces, quotes and `$` stay
+/// literal: single quotes (no interpolation) unless the value holds `'` or ends in `\\`, which
+/// compose-go's dotenv parser can't express there; then double quotes with `\\`, `"` escaped
+/// and `$` doubled (compose's interpolation escape).
+pub(super) fn write_env_file(path: &FsPath, env: &Value) -> ApiResult<()> {
+    validate_env(env)?;
+    let mut out = String::new();
+    for p in env.as_array().into_iter().flatten() {
+        let Some(name) = p["name"].as_str() else {
+            continue;
+        };
+        let value = p["value"].as_str().unwrap_or("");
+        if !value.contains('\'') && !value.ends_with('\\') {
+            out.push_str(&format!("{name}='{value}'\n"));
+            continue;
+        }
+        let v = value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('$', "$$");
+        out.push_str(&format!("{name}=\"{v}\"\n"));
     }
     std::fs::write(path, out).map_err(internal)
+}
+
+/// A per-invocation env file, deleted on drop: concurrent compose runs never share one.
+pub(super) struct EnvFile(pub PathBuf);
+
+impl Drop for EnvFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Writes the stack `Env` to a fresh env file in `dir` and unsets those names in `cmd`, so
+/// compose interpolation takes the file's values over rdockr's own process environment.
+pub(super) fn stack_env(cmd: &mut Command, dir: &FsPath, env: &Value) -> ApiResult<EnvFile> {
+    let f = EnvFile(dir.join(format!("stack-{}.env", uuid::Uuid::new_v4().simple())));
+    write_env_file(&f.0, env)?;
+    for p in env.as_array().into_iter().flatten() {
+        if let Some(name) = p["name"].as_str() {
+            cmd.env_remove(name);
+        }
+    }
+    Ok(f)
 }
 
 fn check_files(entry: &str, extra: &Value) -> ApiResult<()> {
@@ -294,6 +337,7 @@ async fn create(
         json!([])
     };
     check_files(entry, &extra)?;
+    validate_env(&p["Env"])?;
     {
         let conn = s.db.lock().unwrap();
         if db::list(&conn, BUCKET)?
@@ -391,6 +435,7 @@ async fn redeploy(
         return Err(bad_request("Stack is not created from git"));
     }
     let pull = p["PullImage"] == true || p["RepullImageAndRedeploy"] == true;
+    validate_env(&p["Env"])?;
     let apply = move |stack: &mut Value| {
         if let Some(r) = p["RepositoryReferenceName"]
             .as_str()
@@ -551,6 +596,7 @@ async fn update_git(
     }
     stack["AdditionalFiles"] = extra;
     stack["AutoUpdate"] = p["AutoUpdate"].clone();
+    validate_env(&p["Env"])?;
     stack["Env"] = p["Env"].clone();
     if stack["Type"] == 1 {
         stack["Option"] = json!({ "Prune": p["Prune"] == true });
@@ -611,9 +657,17 @@ mod tests {
     #[test]
     fn env_file_rejects_line_breaks() {
         let f = std::env::temp_dir().join(format!("rdockr-env-{}", uuid::Uuid::new_v4()));
-        let ok = json!([{"name": "A", "value": "x=y"}]);
+        let ok = json!([
+            {"name": "A", "value": "x=y"},
+            {"name": "B", "value": "abc # tail"},
+            {"name": "C", "value": "it's \"q\" $X \\"},
+            {"name": "D", "value": "$X \"q\""},
+        ]);
         write_env_file(&f, &ok).unwrap();
-        assert_eq!(std::fs::read_to_string(&f).unwrap(), "A=x=y\n");
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            "A='x=y'\nB='abc # tail'\nC=\"it's \\\"q\\\" $$X \\\\\"\nD='$X \"q\"'\n"
+        );
         for bad in [
             json!([{"name": "A", "value": "x\nB=1"}]),
             json!([{"name": "A", "value": "x\r"}]),

@@ -160,6 +160,7 @@ fn non_admin(id: i64) -> Claims {
         exp: 0,
         iat: 0,
         jti: String::new(),
+        token_gen: 0,
     }
 }
 

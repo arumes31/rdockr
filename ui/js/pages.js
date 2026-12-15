@@ -608,6 +608,8 @@ async function k8sAppDetail(el, { ns, name, ctx }) {
 }
 
 // ---------- Environments, groups, tags ----------
+// Edge environments (types 4 and 7) are trusted only once explicitly accepted.
+const untrusted = (r) => ([4, 7].includes(r.Type) ? r.UserTrusted !== true : r.UserTrusted === false);
 function environments(el, { ctx }) {
   let groups = []; let tags = [];
   listPage(el, {
@@ -624,7 +626,7 @@ function environments(el, { ctx }) {
       { key: 'URL', label: 'URL', render: (r) => h('code', {}, r.URL) },
       { key: 'grp', label: 'Group', text: (r) => groups.find((g) => g.Id === r.GroupId)?.Name || '', render: (r) => groups.find((g) => g.Id === r.GroupId)?.Name || '' },
       { key: 'tags', label: 'Tags', text: (r) => (r.TagIds || []).map((t) => tags.find((x) => x.ID === t)?.Name).join(' '), render: (r) => pills((r.TagIds || []).map((t) => tags.find((x) => x.ID === t)?.Name || t), 'green') },
-      { key: 'trust', label: 'Trusted', text: (r) => (r.UserTrusted === false ? 'no' : 'yes'), render: (r) => (r.UserTrusted === false ? pill('untrusted', 'red') : '') },
+      { key: 'trust', label: 'Trusted', text: (r) => (untrusted(r) ? 'no' : 'yes'), render: (r) => (untrusted(r) ? pill('untrusted', 'red') : '') },
       { key: 'Id', label: 'Ref.', num: true },
     ],
     views: [{ label: 'By Group', group: (r) => groups.find((g) => g.Id === r.GroupId)?.Name || '' }, { label: 'Alphabetically', sort: (a, b) => a.Name.localeCompare(b.Name) }],

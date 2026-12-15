@@ -207,6 +207,7 @@ mod tests {
             exp: 0,
             iat: 0,
             jti: String::new(),
+            token_gen: 0,
         }
     }
 

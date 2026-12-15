@@ -261,6 +261,9 @@ async fn update(
     }
     db::put(&conn, BUCKET, id, &e)?;
     drop(conn);
+    if u.get("UserTrusted").is_some_and(|v| v != true) {
+        crate::tunnel::close(id);
+    }
     // reconcileK8sServiceAccounts: lost access must not wait for the user's next request.
     if u.get("UserAccessPolicies").is_some() || u.get("TeamAccessPolicies").is_some() {
         super::kube_access::reconcile(&s, None, Some(id));

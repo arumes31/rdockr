@@ -98,6 +98,7 @@ async fn update(
     }
     let conn = s.db.lock().unwrap();
     let mut rc = db::get(&conn, BUCKET, id)?.ok_or_else(rc_not_found)?;
+    let (mut users, mut team_ids) = (p.users.clone(), p.teams.clone());
     if !c.is_admin() {
         let teams = access::team_ids(&conn, c.id)?;
         let denied = |m: &str| err(StatusCode::FORBIDDEN, m, "Access denied to resource");
@@ -122,17 +123,22 @@ async fn update(
                 .unwrap_or_default()
         };
         let (old_users, old_teams) = (ids("UserAccesses", "UserId"), ids("TeamAccesses", "TeamId"));
+        // A public control keeps its grants: the editor sends empty lists for "Public".
+        if p.public {
+            users.extend(old_users.iter().filter(|u| !p.users.contains(u)));
+            team_ids.extend(old_teams.iter().filter(|t| !p.teams.contains(t)));
+        }
         let added = p.users.iter().any(|u| *u != c.id && !old_users.contains(u))
             || p.teams
                 .iter()
                 .any(|t| !teams.contains(t) && !old_teams.contains(t));
-        let removed = old_users.iter().any(|u| !p.users.contains(u))
-            || old_teams.iter().any(|t| !p.teams.contains(t));
+        let removed = old_users.iter().any(|u| !users.contains(u))
+            || old_teams.iter().any(|t| !team_ids.contains(t));
         if added || removed {
             return Err(denied("Permission denied to update the resource control"));
         }
     }
-    let fresh = access::new_rc("", 0, &p.users, &p.teams);
+    let fresh = access::new_rc("", 0, &users, &team_ids);
     rc["UserAccesses"] = fresh["UserAccesses"].clone();
     rc["TeamAccesses"] = fresh["TeamAccesses"].clone();
     rc["Public"] = p.public.into();
@@ -229,15 +235,11 @@ mod tests {
             call(&app, "PUT", &url, Some(&admin), both.clone()).await.0,
             StatusCode::OK
         );
-        let (st, _) = call(
-            &app,
-            "PUT",
-            &url,
-            Some(&bt),
-            json!({"Public": true, "Users": [bob]}),
-        )
-        .await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "users cannot remove others");
+        // The access editor's "Public" payload: empty lists keep the existing grants.
+        let editor = json!({"Public": true, "AdministratorsOnly": false, "Users": [], "Teams": []});
+        let (st, rc3) = call(&app, "PUT", &url, Some(&bt), editor).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(rc3["UserAccesses"].as_array().unwrap().len(), 2, "eve kept");
         assert_eq!(
             call(&app, "PUT", &url, Some(&bt), both).await.0,
             StatusCode::OK

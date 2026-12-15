@@ -117,6 +117,7 @@ pub fn issue_token(s: &AppState, user: &Value) -> ApiResult<String> {
         exp: now + secs,
         iat: now,
         jti: uuid::Uuid::new_v4().to_string(),
+        token_gen: user["TokenGen"].as_u64().unwrap_or(0),
     };
     EncodingKey::from_secret(&s.secret)
         .and_then(|k| jsonwebtoken::encode(&Header::new(Algorithm::HS384), &claims, &k))
@@ -229,8 +230,7 @@ pub fn decode(s: &AppState, headers: &HeaderMap) -> Option<Claims> {
 pub fn current(s: &AppState, headers: &HeaderMap) -> Option<Claims> {
     let mut c = decode(s, headers)?;
     let u = db::get(&s.db.lock().unwrap(), users::BUCKET, c.id).ok()??;
-    // Strict `<`: a login in the same second as the change keeps working.
-    if c.iat < u["TokenIssueAt"].as_u64().unwrap_or(0) {
+    if c.token_gen != u["TokenGen"].as_u64().unwrap_or(0) {
         return None;
     }
     c.role = u["Role"].as_i64()?;
@@ -285,8 +285,6 @@ mod tests {
         let (app, admin) = app_with_admin().await;
         let bob = create_user(&app, &admin, "bob", 2).await;
         let old = login_as(&app, "bob", PW).await;
-        // Tokens carry whole seconds; move past the login second.
-        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         let np = "anotherlongpassword1";
         let url = format!("/api/users/{bob}/passwd");
         let body = json!({"Password": PW, "NewPassword": np});

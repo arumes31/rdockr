@@ -44,7 +44,7 @@ export async function accessSection(rc, resourceId, type, onSaved) {
   const form = h('form', { onchange: () => { restricted.hidden = form.querySelector(`input[name=${name}]:checked`).value !== 'restricted'; }, onsubmit: async (e) => {
     e.preventDefault();
     const m = form.querySelector(`input[name=${name}]:checked`).value;
-    const body = { Public: m === 'public', AdministratorsOnly: m === 'admins', Users: m === 'restricted' ? up.value() : [], Teams: m === 'restricted' ? tp.value() : [] };
+    const body = { Public: m === 'public', AdministratorsOnly: m === 'admins', Users: m === 'admins' ? [] : up.value(), Teams: m === 'admins' ? [] : tp.value() };
     try {
       const saved = own ? await put(`/api/resource_controls/${rc.Id}`, body) : await post('/api/resource_controls', { ...body, ResourceID: resourceId, Type: type });
       toast('Access control saved');

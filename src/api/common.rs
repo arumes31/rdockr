@@ -19,6 +19,9 @@ pub struct Claims {
     pub exp: u64,
     pub iat: u64,
     pub jti: String,
+    /// Must match the user's stored `TokenGen` (bumped on password change).
+    #[serde(default)]
+    pub token_gen: u64,
 }
 
 impl Claims {
