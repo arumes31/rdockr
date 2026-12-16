@@ -10,8 +10,9 @@ the console and snapshots work as on a local socket.
 - **Master lock:** set `AGENT_MASTER_FINGERPRINT` (SHA-256 of the master's DER client certificate,
   shown below) so only that master is ever served. Without it the agent pins the first client
   certificate that connects, and until rdockr connects any device in the allowed networks could
-  take that place; the agent logs a warning then. The pin lives in `/data/master.pin`; delete it
-  to re-pair.
+  take that place; the agent logs a warning then. The pin lives in `/data/master.pin`. To re-pair: stop
+  the agent, set `AGENT_MASTER_FINGERPRINT` to the new master's fingerprint (or clear it), delete
+  `master.pin` from the agent's volume, then recreate the container.
 - **IPv6:** the default `[::]:9001` falls back to `0.0.0.0:9001` where IPv6 is disabled.
 - **Server certificate:** created on first start for the names/IPs in `AGENT_SAN`. Give its
   `agent-cert.pem` to rdockr as the environment's CA certificate.
