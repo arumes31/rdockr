@@ -84,6 +84,8 @@ function containers(el, { ctx }) {
     title: 'Containers',
     load: async () => (await get(D(ctx, '/containers/json?all=1'))).map((c, i) => ({ ...c, _ref: i + 1, _state: containerState(c), _name: containerName(c) })),
     rowId: (r) => r.Id,
+    chips: [{ label: 'All' }, { label: 'Running', test: (r) => r._state === 'running' }, { label: 'Stopped', test: (r) => r._state === 'stopped' },
+      { label: 'Unhealthy', test: (r) => r._state === 'unhealthy' || r._state === 'failed' }],
     stats: (rows) => {
       const n = (...st) => rows.filter((r) => st.includes(r._state)).length;
       return statTiles([['Running', n('running'), 'up'], ['Stopped', n('stopped'), 'off'], ['Unhealthy', n('failed', 'unhealthy'), 'down'],

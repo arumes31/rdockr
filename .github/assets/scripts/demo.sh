@@ -17,9 +17,9 @@ docker network create $P-net >/dev/null
 docker run -d --name $P-dind --network $P-net --privileged -v $P-sock:/dind docker:dind --host=unix:///dind/docker.sock >/dev/null
 until docker exec $P-dind docker -H unix:///dind/docker.sock info >/dev/null 2>&1; do sleep 1; done
 D="docker exec $P-dind docker -H unix:///dind/docker.sock"
-$D run -d --name web -p 8080:80 nginx:alpine >/dev/null
-$D run -d --name cache redis:alpine >/dev/null
-$D run -d --name db -e POSTGRES_PASSWORD=demo postgres:alpine >/dev/null
+$D run -d --name web -p 8080:80 --label com.docker.compose.project=shop nginx:alpine >/dev/null
+$D run -d --name cache --label com.docker.compose.project=shop redis:alpine >/dev/null
+$D run -d --name db --label com.docker.compose.project=shop -e POSTGRES_PASSWORD=demo postgres:alpine >/dev/null
 $D create --name nightly-job busybox true >/dev/null
 $D volume create app-data >/dev/null
 GID=$(docker exec $P-dind stat -c %g /dind/docker.sock)

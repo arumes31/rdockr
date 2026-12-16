@@ -8,7 +8,7 @@ import { applyFilters, groupRows } from './lib.js';
  *        stats?(rows), open?(r) }
  */
 export function listPage(root, cfg) {
-  const st = { rows: [], filters: {}, selected: new Set(), view: 0, openFilter: null, q: '' };
+  const st = { rows: [], filters: {}, selected: new Set(), view: 0, openFilter: null, q: '', chip: 0 };
   const head = h('div', { class: 'page-head' }, h('h1', {}, cfg.title));
   const plate = h('div');
   const bar = h('div', { class: 'toolbar' });
@@ -31,7 +31,7 @@ export function listPage(root, cfg) {
     render();
   }
 
-  const selRows = () => st.rows.filter((r) => st.selected.has(cfg.rowId(r)));
+  const selRows = () => visible().filter((r) => st.selected.has(cfg.rowId(r)));
 
   function select(id, additive) {
     if (!additive) st.selected.clear();
@@ -78,14 +78,17 @@ export function listPage(root, cfg) {
           onclick: () => { st.view = i; render(); } }, v.label)))
       : null;
     clear(head, h('h1', {}, cfg.title), btns);
-    clear(bar, h('div', { class: 'tb-left' }, h('span', { class: 'muted' }, `${st.rows.length} total`), refresh), h('div', { class: 'tb-right' }, views));
+    const chips = cfg.chips ? h('div', { class: 'chips', role: 'group', 'aria-label': 'Quick filter' }, cfg.chips.map((c, i) => h('button', { type: 'button', class: i === st.chip ? 'chip on' : 'chip', 'aria-pressed': String(i === st.chip),
+      onclick: () => { st.chip = i; const vis = new Set(visible().map(cfg.rowId)); for (const id of st.selected) if (!vis.has(id)) st.selected.delete(id); render(); } }, c.label, h('span', { class: 'chip-n' }, String(c.test ? st.rows.filter(c.test).length : st.rows.length))))) : null;
+    clear(bar, h('div', { class: 'tb-left' }, chips || h('span', { class: 'muted' }, `${st.rows.length} total`), refresh), h('div', { class: 'tb-right' }, views));
   }
 
   function header() {
-    const all = st.rows.length > 0 && st.rows.every((r) => st.selected.has(cfg.rowId(r)));
+    const shown = visible();
+    const all = shown.length > 0 && shown.every((r) => st.selected.has(cfg.rowId(r)));
     return h('thead', {}, h('tr', {},
       h('th', { class: 'cb' }, h('input', { type: 'checkbox', 'aria-label': 'Select all', checked: all,
-        onchange: (e) => { st.selected = new Set(e.target.checked ? st.rows.map(cfg.rowId) : []); render(); } })),
+        onchange: (e) => { st.selected = new Set(e.target.checked ? shown.map(cfg.rowId) : []); render(); } })),
       cfg.columns.map((c) => {
         const on = !!st.filters[c.key];
         const th = h('th', { class: c.num ? 'num' : '' }, h('span', {}, c.label),
@@ -118,10 +121,16 @@ export function listPage(root, cfg) {
     cfg.columns.map((c) => h('td', { class: c.num ? 'num' : '' }, c.render ? c.render(r) : String(r[c.key] ?? ''))));
   }
 
-  function renderTable(keepHead) {
+  // Rows after chip, column filters and search: select-all and bulk actions only reach these.
+  function visible() {
     const q = st.q.trim().toLowerCase();
-    const rows = applyFilters(st.rows, cfg.columns, st.filters)
+    const chip = cfg.chips?.[st.chip]?.test;
+    return applyFilters(chip ? st.rows.filter(chip) : st.rows, cfg.columns, st.filters)
       .filter((r) => !q || cfg.columns.some((c) => String(c.text ? c.text(r) : r[c.key] ?? '').toLowerCase().includes(q)));
+  }
+
+  function renderTable(keepHead) {
+    const rows = visible();
     const view = cfg.views ? cfg.views[st.view] : {};
     let body;
     if (view.group) {
