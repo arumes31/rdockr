@@ -70,15 +70,7 @@ async fn open_hijack(
         .strip_prefix("tcp://")
         .ok_or("unsupported environment URL")?;
     let tls = &endpoint["TLSConfig"];
-    // Same default ports as the REST client: 443 with TLS, 80 without.
-    let has_port = addr
-        .rsplit_once(':')
-        .is_some_and(|(h, p)| p.parse::<u16>().is_ok() && (!h.contains(':') || h.ends_with(']')));
-    let addr = &if has_port {
-        addr.to_string()
-    } else {
-        format!("{addr}:{}", if tls["TLS"] == true { 443 } else { 80 })
-    };
+    let (addr, host) = engine_addr(addr, tls["TLS"] == true);
     let tcp = tokio::net::TcpStream::connect(addr.as_str()).await?;
     if tls["TLS"] != true {
         return upgrade(tcp, path, body).await;
@@ -97,15 +89,33 @@ async fn open_hijack(
         key: read("TLSKey")?,
         insecure: tls["TLSSkipVerify"] == true,
     };
-    let host = addr
-        .as_str()
-        .rsplit_once(':')
-        .map_or(addr.as_str(), |(h, _)| h);
-    let name = rustls::pki_types::ServerName::try_from(host.trim_matches(['[', ']']).to_string())?;
+    let name = rustls::pki_types::ServerName::try_from(host)?;
     let stream = crate::kube::tls_connector(&creds)?
         .connect(name, tcp)
         .await?;
     upgrade(stream, path, body).await
+}
+
+/// `host[:port]` of a tcp:// URL as (connect address, TLS server name). The port defaults
+/// like the REST client's (443 with TLS, 80 without); IPv6 takes brackets: `[::1]:2376`.
+fn engine_addr(authority: &str, tls: bool) -> (String, String) {
+    let default = if tls { 443 } else { 80 };
+    if let Some(rest) = authority.strip_prefix('[')
+        && let Some((host, after)) = rest.split_once(']')
+    {
+        let port = after
+            .strip_prefix(':')
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(default);
+        return (format!("[{host}]:{port}"), host.to_string());
+    }
+    if authority.parse::<std::net::Ipv6Addr>().is_ok() {
+        return (format!("[{authority}]:{default}"), authority.to_string());
+    }
+    match authority.rsplit_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() => (authority.to_string(), h.to_string()),
+        _ => (format!("{authority}:{default}"), authority.to_string()),
+    }
 }
 
 async fn upgrade<T>(io: T, path: &str, body: String) -> Result<Hijacked, BoxError>
@@ -215,6 +225,24 @@ async fn try_forward_tcp(
 #[cfg(test)]
 mod tests {
     use axum::{body::Body, http::Request};
+
+    #[test]
+    fn engine_addr_defaults_ports_and_handles_ipv6() {
+        for (input, tls, addr, host) in [
+            ("agent.lan", true, "agent.lan:443", "agent.lan"),
+            ("agent.lan", false, "agent.lan:80", "agent.lan"),
+            ("10.0.0.5:9001", true, "10.0.0.5:9001", "10.0.0.5"),
+            ("[fd00::1]", true, "[fd00::1]:443", "fd00::1"),
+            ("[fd00::1]:2376", true, "[fd00::1]:2376", "fd00::1"),
+            ("fd00::1", false, "[fd00::1]:80", "fd00::1"),
+        ] {
+            assert_eq!(
+                super::engine_addr(input, tls),
+                (addr.to_string(), host.to_string()),
+                "{input}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn forward_tcp_streams_and_strips_auth() {
