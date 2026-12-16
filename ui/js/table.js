@@ -1,6 +1,6 @@
 // Generic resource list: page header, optional stat tiles, toolbar, dense grouped table with per-column filters.
 import { h, clear, icon, iconBtn, toast, confirmDialog } from './dom.js';
-import { applyFilters, groupRows } from './lib.js';
+import { visibleRows, groupRows } from './lib.js';
 
 /**
  * cfg: { title, load(), rowId(r), columns:[{key,label,render?,text?,num?}], views?:[{label,group?}],
@@ -88,7 +88,7 @@ export function listPage(root, cfg) {
     const all = shown.length > 0 && shown.every((r) => st.selected.has(cfg.rowId(r)));
     return h('thead', {}, h('tr', {},
       h('th', { class: 'cb' }, h('input', { type: 'checkbox', 'aria-label': 'Select all', checked: all,
-        onchange: (e) => { st.selected = new Set(e.target.checked ? shown.map(cfg.rowId) : []); render(); } })),
+        onchange: (e) => { st.selected = new Set(e.target.checked ? visible().map(cfg.rowId) : []); render(); } })),
       cfg.columns.map((c) => {
         const on = !!st.filters[c.key];
         const th = h('th', { class: c.num ? 'num' : '' }, h('span', {}, c.label),
@@ -122,12 +122,7 @@ export function listPage(root, cfg) {
   }
 
   // Rows after chip, column filters and search: select-all and bulk actions only reach these.
-  function visible() {
-    const q = st.q.trim().toLowerCase();
-    const chip = cfg.chips?.[st.chip]?.test;
-    return applyFilters(chip ? st.rows.filter(chip) : st.rows, cfg.columns, st.filters)
-      .filter((r) => !q || cfg.columns.some((c) => String(c.text ? c.text(r) : r[c.key] ?? '').toLowerCase().includes(q)));
-  }
+  const visible = () => visibleRows(st.rows, cfg.columns, { chip: cfg.chips?.[st.chip]?.test, filters: st.filters, q: st.q });
 
   function renderTable(keepHead) {
     const rows = visible();
@@ -144,7 +139,8 @@ export function listPage(root, cfg) {
     if (!rows.length) body = [h('tr', {}, h('td', { colspan: cfg.columns.length + 1, class: 'empty' }, 'No items'))];
     const tbody = h('tbody', {}, body);
     const t = table.querySelector('table');
-    if (keepHead && t) t.tBodies[0].replaceWith(tbody);
+    // Search and column filters redraw only the body: refresh the toolbar so its buttons act on what is shown.
+    if (keepHead && t) { t.tBodies[0].replaceWith(tbody); renderBar(); }
     else clear(table, h('table', { class: 'grid', 'aria-label': cfg.title }, header(), tbody));
   }
 

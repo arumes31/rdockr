@@ -1,7 +1,7 @@
 // Run: docker run --rm -v "$PWD/ui:/ui" -w /ui node:22-alpine node --test test/*.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseHash, matchRoute, applyFilters, groupRows, containerState, portList, demuxLogs, logStream, stackOf, cpuPercent, formatBytes } from '../js/lib.js';
+import { parseHash, matchRoute, applyFilters, visibleRows, groupRows, containerState, portList, demuxLogs, logStream, stackOf, cpuPercent, formatBytes } from '../js/lib.js';
 
 test('parseHash', () => {
   assert.deepEqual(parseHash('#/containers/abc?tab=logs'), { path: '/containers/abc', parts: ['containers', 'abc'], query: { tab: 'logs' } });
@@ -14,6 +14,15 @@ test('matchRoute', () => {
   assert.equal(matchRoute('/containers/:id', '/containers'), null);
   assert.equal(matchRoute('/stacks/new', '/stacks/3'), null);
   assert.deepEqual(matchRoute('/stacks/new', '/stacks/new'), {});
+});
+
+test('visibleRows combines chip, column filters and search', () => {
+  const cols = [{ key: 'n' }, { key: 's' }];
+  const rows = [{ n: 'web', s: 'running' }, { n: 'db', s: 'running' }, { n: 'web-old', s: 'stopped' }];
+  const running = (r) => r.s === 'running';
+  assert.deepEqual(visibleRows(rows, cols, { chip: running, q: 'WEB' }), [rows[0]]);
+  assert.deepEqual(visibleRows(rows, cols, { filters: { n: 'web' }, q: 'stopped' }), [rows[2]]);
+  assert.equal(visibleRows(rows, cols).length, 3);
 });
 
 test('applyFilters uses column text and ANDs filters', () => {
