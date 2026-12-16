@@ -180,6 +180,7 @@ The Edge tunnel always listens on port 8000. Details: [docs/configuration.md](do
 
 - [Installation](docs/installation.md)
 - [Configuration](docs/configuration.md)
+- [Agent (mutual TLS, master lock)](docs/agent.md)
 - [Edge agents](docs/edge-agents.md)
 - [Kubernetes](docs/kubernetes.md)
 - [GitOps](docs/gitops.md)

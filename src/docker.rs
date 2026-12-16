@@ -42,9 +42,77 @@ async fn try_forward(
 pub type Hijacked = TokioIo<hyper::upgrade::Upgraded>;
 
 /// Sends `POST path` with `Upgrade: tcp` and returns the raw stream once the engine answers 101.
-pub async fn hijack(socket: &str, path: &str, body: String) -> Result<Hijacked, BoxError> {
-    let stream = tokio::net::UnixStream::connect(socket).await?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+/// `endpoint` is a stored environment: a local `unix://` socket or a remote `tcp://` engine (TLS).
+/// Connection setup (TCP, TLS, upgrade) is bounded; the console stream itself is not.
+pub async fn hijack(
+    endpoint: &serde_json::Value,
+    path: &str,
+    body: String,
+) -> Result<Hijacked, BoxError> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        open_hijack(endpoint, path, body),
+    )
+    .await
+    .map_err(|_| "timed out connecting to the engine")?
+}
+
+async fn open_hijack(
+    endpoint: &serde_json::Value,
+    path: &str,
+    body: String,
+) -> Result<Hijacked, BoxError> {
+    let url = endpoint["URL"].as_str().unwrap_or_default();
+    if let Some(sock) = url.strip_prefix("unix://") {
+        return upgrade(tokio::net::UnixStream::connect(sock).await?, path, body).await;
+    }
+    let addr = url
+        .strip_prefix("tcp://")
+        .ok_or("unsupported environment URL")?;
+    let tls = &endpoint["TLSConfig"];
+    // Same default ports as the REST client: 443 with TLS, 80 without.
+    let has_port = addr
+        .rsplit_once(':')
+        .is_some_and(|(h, p)| p.parse::<u16>().is_ok() && (!h.contains(':') || h.ends_with(']')));
+    let addr = &if has_port {
+        addr.to_string()
+    } else {
+        format!("{addr}:{}", if tls["TLS"] == true { 443 } else { 80 })
+    };
+    let tcp = tokio::net::TcpStream::connect(addr.as_str()).await?;
+    if tls["TLS"] != true {
+        return upgrade(tcp, path, body).await;
+    }
+    let read = |k: &str| {
+        tls[k]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .map(std::fs::read)
+            .transpose()
+    };
+    let creds = crate::kube::Creds {
+        token: None,
+        ca: read("TLSCACert")?,
+        cert: read("TLSCert")?,
+        key: read("TLSKey")?,
+        insecure: tls["TLSSkipVerify"] == true,
+    };
+    let host = addr
+        .as_str()
+        .rsplit_once(':')
+        .map_or(addr.as_str(), |(h, _)| h);
+    let name = rustls::pki_types::ServerName::try_from(host.trim_matches(['[', ']']).to_string())?;
+    let stream = crate::kube::tls_connector(&creds)?
+        .connect(name, tcp)
+        .await?;
+    upgrade(stream, path, body).await
+}
+
+async fn upgrade<T>(io: T, path: &str, body: String) -> Result<Hijacked, BoxError>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
     tokio::spawn(conn.with_upgrades());
     let req = Request::post(path)
         .header("host", "docker")

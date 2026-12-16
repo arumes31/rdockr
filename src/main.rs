@@ -1,3 +1,4 @@
+mod agent;
 mod agentsign;
 mod api;
 mod db;
@@ -29,6 +30,9 @@ fn random_hex() -> String {
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("agent") {
+        return agent::run().await;
+    }
     let data = std::env::var("RDOCKR_DATA").unwrap_or_else(|_| "./data".into());
     std::fs::create_dir_all(&data).expect("create data dir");
     let conn = db::open(&format!("{data}/rdockr.db")).expect("open database");

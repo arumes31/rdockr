@@ -134,15 +134,14 @@ fn compose_files(st: &Value) -> impl Iterator<Item = &str> {
 
 /// Runs `docker compose <args>` for this stack against its environment's engine.
 async fn compose(s: &AppState, st: &Value, args: &[&str]) -> ApiResult<()> {
-    let socket = socket_of(&endpoints::load(s, st["EndpointId"].as_i64().unwrap_or(0))?)?;
+    let endpoint = endpoints::load(s, st["EndpointId"].as_i64().unwrap_or(0))?;
     let d = dir(st["Id"].as_i64().unwrap_or_default());
     let name = st["Name"].as_str().unwrap_or_default();
     // Stack variables go through an env file so they can't override PATH, LD_PRELOAD etc.
     let mut cmd = tokio::process::Command::new("docker");
     let env_file = super::gitops::stack_env(&mut cmd, &d, &st["Env"])?;
-    cmd.arg("-H")
-        .arg(format!("unix://{socket}"))
-        .arg("compose")
+    super::gitops::target(&mut cmd, &endpoint);
+    cmd.arg("compose")
         .arg("-p")
         .arg(name)
         .arg("--project-directory")

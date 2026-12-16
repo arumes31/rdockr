@@ -1,0 +1,264 @@
+//! `rdockr agent`: serves the local Docker socket over mutual TLS so an rdockr server can add the
+//! host as an ordinary `tcp://` environment (TLS + client certificate), stacks included.
+//! Only clients from Tailscale and private networks may connect (AGENT_ALLOW overrides), and the
+//! first client certificate that connects is pinned: from then on only that master is served.
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime, pem::PemObject};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
+use sha2::{Digest, Sha256};
+
+/// Tailscale (100.64.0.0/10, fd7a:115c:a1e0::/48), RFC 1918, loopback and IPv6 ULA.
+const DEFAULT_ALLOW: &str = "100.64.0.0/10,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,fd7a:115c:a1e0::/48,fc00::/7,::1/128";
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Net(IpAddr, u8);
+
+pub fn parse_nets(s: &str) -> Result<Vec<Net>, String> {
+    s.split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (ip, len) = p.split_once('/').unwrap_or((p, ""));
+            let ip: IpAddr = ip.parse().map_err(|_| format!("bad address {p}"))?;
+            let max = if ip.is_ipv4() { 32 } else { 128 };
+            let len = if len.is_empty() {
+                max
+            } else {
+                len.parse().map_err(|_| format!("bad prefix {p}"))?
+            };
+            if len > max {
+                return Err(format!("bad prefix {p}"));
+            }
+            Ok(Net(ip, len))
+        })
+        .collect()
+}
+
+pub fn allowed(nets: &[Net], ip: IpAddr) -> bool {
+    // IPv4 clients on a dual-stack socket arrive as ::ffff:a.b.c.d.
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    };
+    let bits = |ip: IpAddr| match ip {
+        IpAddr::V4(a) => (u32::from(a) as u128) << 96,
+        IpAddr::V6(a) => u128::from(a),
+    };
+    nets.iter().any(|Net(n, len)| {
+        n.is_ipv4() == ip.is_ipv4() && {
+            let mask = if *len == 0 {
+                0
+            } else {
+                u128::MAX << (128 - u32::from(*len))
+            };
+            bits(*n) & mask == bits(ip) & mask
+        }
+    })
+}
+
+pub fn fingerprint(cert: &[u8]) -> String {
+    Sha256::digest(cert)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Asks every client for a certificate and checks it proves the key; who it is gets decided by
+/// the pin after the handshake.
+#[derive(Debug)]
+struct AnyClient(Arc<rustls::crypto::CryptoProvider>);
+
+impl ClientCertVerifier for AnyClient {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+    fn verify_client_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        Ok(ClientCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(m, c, d, &self.0.signature_verification_algorithms)
+    }
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(m, c, d, &self.0.signature_verification_algorithms)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// The pinned master fingerprint. The first caller writes it (create_new, so one wins a race);
+/// every later caller must match it.
+pub fn check_pin(file: &Path, fp: &str) -> bool {
+    use std::io::Write;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(file)
+    {
+        Ok(mut f) => {
+            let ok = f
+                .write_all(fp.as_bytes())
+                .and_then(|_| f.sync_all())
+                .is_ok();
+            if ok {
+                println!("agent: locked to master {fp}");
+            } else {
+                // A partial pin would refuse the real master forever; the next caller retries.
+                let _ = std::fs::remove_file(file);
+            }
+            ok
+        }
+        Err(_) => std::fs::read_to_string(file).is_ok_and(|p| p.trim() == fp),
+    }
+}
+
+fn load_or_create_cert(dir: &Path) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
+    let (c, k) = (dir.join("agent-cert.pem"), dir.join("agent-key.pem"));
+    if !c.exists() || !k.exists() {
+        // The names and IPs rdockr dials; it trusts this certificate as the agent's CA.
+        let san = std::env::var("AGENT_SAN").unwrap_or_else(|_| "rdockr-agent,localhost".into());
+        let names = san
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let ck = rcgen::generate_simple_self_signed(names.collect::<Vec<_>>())
+            .expect("generate agent certificate");
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&k)
+            .and_then(|mut f| f.write_all(ck.signing_key.serialize_pem().as_bytes()))
+            .expect("write agent key");
+        std::fs::write(&c, ck.cert.pem()).expect("write agent cert");
+    }
+    let certs = CertificateDer::pem_file_iter(&c)
+        .expect("read agent cert")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("parse agent cert");
+    let key = PrivateKeyDer::from_pem_file(&k).expect("read agent key");
+    (certs, key)
+}
+
+pub async fn run() {
+    let dir = PathBuf::from(std::env::var("RDOCKR_DATA").unwrap_or_else(|_| "./data".into()));
+    std::fs::create_dir_all(&dir).expect("create data dir");
+    let nets = parse_nets(&std::env::var("AGENT_ALLOW").unwrap_or_else(|_| DEFAULT_ALLOW.into()))
+        .expect("AGENT_ALLOW");
+    let listen = std::env::var("AGENT_LISTEN").unwrap_or_else(|_| "[::]:9001".into());
+    let sock = std::env::var("AGENT_DOCKER_SOCK").unwrap_or_else(|_| "/var/run/docker.sock".into());
+    let pin = dir.join("master.pin");
+    // Pre-pin from the environment so nobody can race the master to the first connection.
+    if let Ok(fp) = std::env::var("AGENT_MASTER_FINGERPRINT")
+        && !fp.trim().is_empty()
+        && !check_pin(&pin, &fp.trim().to_lowercase())
+    {
+        panic!(
+            "AGENT_MASTER_FINGERPRINT differs from the pinned master in {}",
+            pin.display()
+        );
+    }
+    #[allow(deprecated)] // same provider choice as kube::tls_connector
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let (certs, key) = load_or_create_cert(&dir);
+    let cfg = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
+        .with_client_cert_verifier(Arc::new(AnyClient(provider)))
+        .with_single_cert(certs, key)
+        .expect("tls config");
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+    let l = tokio::net::TcpListener::bind(&listen)
+        .await
+        .expect("bind agent");
+    println!("agent: serving {sock} on {listen}, allowed: {nets:?}");
+    loop {
+        let Ok((tcp, peer)) = l.accept().await else {
+            continue;
+        };
+        if !allowed(&nets, peer.ip()) {
+            eprintln!("agent: refused {peer}: address not allowed");
+            continue;
+        }
+        let (tls, sock, pin) = (tls.clone(), sock.clone(), pin.clone());
+        tokio::spawn(async move {
+            let hs =
+                tokio::time::timeout(std::time::Duration::from_secs(10), tls.accept(tcp)).await;
+            let Ok(Ok(mut stream)) = hs else { return };
+            let fp = match stream.get_ref().1.peer_certificates() {
+                Some([c, ..]) => fingerprint(c),
+                _ => return,
+            };
+            if !check_pin(&pin, &fp) {
+                eprintln!("agent: refused {peer}: not the pinned master");
+                return;
+            }
+            // Raw byte splice: exec, attach and log streams work as on the socket itself.
+            if let Ok(mut docker) = tokio::net::UnixStream::connect(&sock).await {
+                let _ = tokio::io::copy_bidirectional(&mut stream, &mut docker).await;
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_allow_list_admits_tailscale_and_private_only() {
+        let n = parse_nets(DEFAULT_ALLOW).unwrap();
+        for ok in [
+            "100.113.20.124",
+            "10.1.2.3",
+            "172.20.0.1",
+            "192.168.1.5",
+            "fd7a:115c:a1e0::1",
+            "::ffff:100.64.0.1",
+        ] {
+            assert!(allowed(&n, ok.parse().unwrap()), "{ok}");
+        }
+        for bad in [
+            "8.8.8.8",
+            "100.128.0.1",
+            "172.32.0.1",
+            "2001:db8::1",
+            "::ffff:1.1.1.1",
+        ] {
+            assert!(!allowed(&n, bad.parse().unwrap()), "{bad}");
+        }
+        assert!(parse_nets("10.0.0.0/33").is_err());
+    }
+
+    #[test]
+    fn first_master_is_pinned() {
+        let d = std::env::temp_dir().join(format!("pin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("master.pin");
+        assert!(check_pin(&f, "aa"));
+        assert!(check_pin(&f, "aa"));
+        assert!(!check_pin(&f, "bb"));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+}
