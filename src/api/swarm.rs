@@ -311,7 +311,11 @@ pub async fn snapshot_endpoint(s: &AppState, id: i64) -> ApiResult<()> {
     if e["Type"] != 1 || !(url.starts_with("unix://") || url.starts_with("tcp://")) {
         return Ok(());
     }
-    let snap = take_snapshot(&e).await;
+    // A remote engine that accepts but never answers must not stall every later snapshot.
+    let snap = tokio::time::timeout(std::time::Duration::from_secs(60), take_snapshot(&e))
+        .await
+        .ok()
+        .flatten();
     let conn = s.db.lock().unwrap();
     // Reload under the lock so a concurrent edit of the environment is not overwritten.
     let Some(mut e) = db::get(&conn, endpoints::BUCKET, id)? else {

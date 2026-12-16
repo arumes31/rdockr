@@ -34,5 +34,17 @@ volumes:
   rdockr-agent:
 ```
 
-Then in rdockr: **Environments → Add → Docker API**, URL `tcp://100.64.0.10:9001`, TLS on, CA =
-the agent's `agent-cert.pem`, client certificate and key = the master's.
+Register it with rdockr. The web form has no certificate fields yet, so use the API:
+
+```sh
+# once: the master client certificate (keep master-key.pem secret)
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+  -subj /CN=rdockr-master -keyout master-key.pem -out master-cert.pem
+openssl x509 -in master-cert.pem -outform DER | sha256sum   # AGENT_MASTER_FINGERPRINT
+
+# per host: the agent certificate, then the environment
+docker exec rdockr-agent cat /data/agent-cert.pem > agent-cert.pem
+curl -H "Authorization: Bearer $TOKEN" -F Name=host1 -F EndpointCreationType=1 \
+  -F URL=tcp://100.64.0.10:9001 -F TLS=true -F TLSCACertFile=@agent-cert.pem \
+  -F TLSCertFile=@master-cert.pem -F TLSKeyFile=@master-key.pem http://rdockr:9000/api/endpoints
+```

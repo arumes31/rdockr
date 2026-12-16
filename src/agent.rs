@@ -121,6 +121,9 @@ pub fn check_pin(file: &Path, fp: &str) -> bool {
                 .is_ok();
             if ok {
                 println!("agent: locked to master {fp}");
+            } else {
+                // A partial pin would refuse the real master forever; the next caller retries.
+                let _ = std::fs::remove_file(file);
             }
             ok
         }
@@ -139,7 +142,15 @@ fn load_or_create_cert(dir: &Path) -> (Vec<CertificateDer<'static>>, PrivateKeyD
             .filter(|s| !s.is_empty());
         let ck = rcgen::generate_simple_self_signed(names.collect::<Vec<_>>())
             .expect("generate agent certificate");
-        std::fs::write(&k, ck.signing_key.serialize_pem()).expect("write agent key");
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&k)
+            .and_then(|mut f| f.write_all(ck.signing_key.serialize_pem().as_bytes()))
+            .expect("write agent key");
         std::fs::write(&c, ck.cert.pem()).expect("write agent cert");
     }
     let certs = CertificateDer::pem_file_iter(&c)
