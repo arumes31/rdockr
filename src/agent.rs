@@ -170,32 +170,69 @@ pub async fn run() {
     let sock = std::env::var("AGENT_DOCKER_SOCK").unwrap_or_else(|_| "/var/run/docker.sock".into());
     let pin = dir.join("master.pin");
     // Pre-pin from the environment so nobody can race the master to the first connection.
-    if let Ok(fp) = std::env::var("AGENT_MASTER_FINGERPRINT")
-        && !fp.trim().is_empty()
-        && !check_pin(&pin, &fp.trim().to_lowercase())
-    {
-        panic!(
-            "AGENT_MASTER_FINGERPRINT differs from the pinned master in {}",
-            pin.display()
-        );
+    match std::env::var("AGENT_MASTER_FINGERPRINT") {
+        Ok(fp) if !fp.trim().is_empty() => {
+            if !check_pin(&pin, &fp.trim().to_lowercase()) {
+                panic!(
+                    "AGENT_MASTER_FINGERPRINT differs from the pinned master in {}",
+                    pin.display()
+                );
+            }
+        }
+        _ if !pin.exists() => eprintln!(
+            "agent: WARNING no AGENT_MASTER_FINGERPRINT; the first allowed client to connect becomes the master"
+        ),
+        _ => {}
     }
+    let l = bind(&listen).await;
+    println!(
+        "agent: serving {sock} on {}, allowed: {nets:?}",
+        l.local_addr().unwrap()
+    );
+    serve(l, nets, acceptor(&dir), sock, pin).await
+}
+
+/// `[::]` fails where IPv6 is disabled; fall back to IPv4 on the same port.
+async fn bind(listen: &str) -> tokio::net::TcpListener {
+    match tokio::net::TcpListener::bind(listen).await {
+        Ok(l) => l,
+        Err(e) => match listen.strip_prefix("[::]:") {
+            Some(port) => tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+                .await
+                .expect("bind agent"),
+            None => panic!("bind agent on {listen}: {e}"),
+        },
+    }
+}
+
+fn acceptor(dir: &Path) -> tokio_rustls::TlsAcceptor {
     #[allow(deprecated)] // same provider choice as kube::tls_connector
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let (certs, key) = load_or_create_cert(&dir);
+    let (certs, key) = load_or_create_cert(dir);
     let cfg = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .expect("tls versions")
         .with_client_cert_verifier(Arc::new(AnyClient(provider)))
         .with_single_cert(certs, key)
         .expect("tls config");
-    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
-    let l = tokio::net::TcpListener::bind(&listen)
-        .await
-        .expect("bind agent");
-    println!("agent: serving {sock} on {listen}, allowed: {nets:?}");
+    tokio_rustls::TlsAcceptor::from(Arc::new(cfg))
+}
+
+async fn serve(
+    l: tokio::net::TcpListener,
+    nets: Vec<Net>,
+    tls: tokio_rustls::TlsAcceptor,
+    sock: String,
+    pin: PathBuf,
+) {
     loop {
-        let Ok((tcp, peer)) = l.accept().await else {
-            continue;
+        let (tcp, peer) = match l.accept().await {
+            Ok(a) => a,
+            Err(_) => {
+                // e.g. out of file handles: don't spin the CPU while it lasts.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
         };
         if !allowed(&nets, peer.ip()) {
             eprintln!("agent: refused {peer}: address not allowed");
@@ -259,6 +296,77 @@ mod tests {
         assert!(check_pin(&f, "aa"));
         assert!(check_pin(&f, "aa"));
         assert!(!check_pin(&f, "bb"));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn serves_only_the_pinned_master() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let d = std::env::temp_dir().join(format!("agent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        // Fake engine: echoes what it gets.
+        let sock = d.join("docker.sock");
+        let ul = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = ul.accept().await {
+                tokio::spawn(async move {
+                    let mut b = [0u8; 64];
+                    if let Ok(n) = s.read(&mut b).await {
+                        let _ = s.write_all(&b[..n]).await;
+                    }
+                });
+            }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let nets = parse_nets("127.0.0.0/8").unwrap();
+        let tls = acceptor(&d);
+        let ca = std::fs::read(d.join("agent-cert.pem")).unwrap();
+        tokio::spawn(serve(
+            l,
+            nets,
+            tls,
+            sock.to_string_lossy().into(),
+            d.join("master.pin"),
+        ));
+        let client = |name: &str| {
+            let ck = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
+            crate::kube::tls_connector(&crate::kube::Creds {
+                token: None,
+                ca: Some(ca.clone()),
+                cert: Some(ck.cert.pem().into_bytes()),
+                key: Some(ck.signing_key.serialize_pem().into_bytes()),
+                insecure: false,
+            })
+            .unwrap()
+        };
+        let echo = |c: tokio_rustls::TlsConnector| async move {
+            let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let mut s = c.connect(name, tcp).await.ok()?;
+            s.write_all(b"ping").await.ok()?;
+            let mut b = [0u8; 4];
+            s.read_exact(&mut b).await.ok()?;
+            Some(b)
+        };
+        let master = client("master");
+        assert_eq!(
+            echo(master.clone()).await,
+            Some(*b"ping"),
+            "first client is pinned and served"
+        );
+        assert_eq!(
+            echo(master).await,
+            Some(*b"ping"),
+            "pinned master is served again"
+        );
+        assert_eq!(
+            echo(client("intruder")).await,
+            None,
+            "another certificate is refused"
+        );
         std::fs::remove_dir_all(d).unwrap();
     }
 }
