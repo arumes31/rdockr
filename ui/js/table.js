@@ -8,7 +8,7 @@ import { applyFilters, groupRows } from './lib.js';
  *        stats?(rows), open?(r) }
  */
 export function listPage(root, cfg) {
-  const st = { rows: [], filters: {}, selected: new Set(), view: 0, openFilter: null, q: '' };
+  const st = { rows: [], filters: {}, selected: new Set(), view: 0, openFilter: null, q: '', chip: 0 };
   const head = h('div', { class: 'page-head' }, h('h1', {}, cfg.title));
   const plate = h('div');
   const bar = h('div', { class: 'toolbar' });
@@ -78,7 +78,9 @@ export function listPage(root, cfg) {
           onclick: () => { st.view = i; render(); } }, v.label)))
       : null;
     clear(head, h('h1', {}, cfg.title), btns);
-    clear(bar, h('div', { class: 'tb-left' }, h('span', { class: 'muted' }, `${st.rows.length} total`), refresh), h('div', { class: 'tb-right' }, views));
+    const chips = cfg.chips ? h('div', { class: 'chips', role: 'group', 'aria-label': 'Quick filter' }, cfg.chips.map((c, i) => h('button', { type: 'button', class: i === st.chip ? 'chip on' : 'chip', 'aria-pressed': String(i === st.chip),
+      onclick: () => { st.chip = i; render(); } }, c.label, h('span', { class: 'chip-n' }, String(c.test ? st.rows.filter(c.test).length : st.rows.length))))) : null;
+    clear(bar, h('div', { class: 'tb-left' }, chips || h('span', { class: 'muted' }, `${st.rows.length} total`), refresh), h('div', { class: 'tb-right' }, views));
   }
 
   function header() {
@@ -120,7 +122,8 @@ export function listPage(root, cfg) {
 
   function renderTable(keepHead) {
     const q = st.q.trim().toLowerCase();
-    const rows = applyFilters(st.rows, cfg.columns, st.filters)
+    const chip = cfg.chips?.[st.chip]?.test;
+    const rows = applyFilters(chip ? st.rows.filter(chip) : st.rows, cfg.columns, st.filters)
       .filter((r) => !q || cfg.columns.some((c) => String(c.text ? c.text(r) : r[c.key] ?? '').toLowerCase().includes(q)));
     const view = cfg.views ? cfg.views[st.view] : {};
     let body;

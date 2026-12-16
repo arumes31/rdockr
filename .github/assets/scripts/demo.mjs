@@ -4,7 +4,7 @@ import { chromium } from 'playwright';
 
 const url = process.env.RDOCKR_URL ?? 'http://localhost:9000';
 const assets = process.env.ASSETS;
-const size = { width: 1200, height: 750 };
+const size = { width: 1920, height: 1080 };
 const browser = await chromium.launch();
 const ctx = await browser.newContext({ viewport: size, recordVideo: { dir: `${assets}/video`, size } });
 // Recorded video has no pointer: draw one that follows the mouse.

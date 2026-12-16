@@ -182,11 +182,22 @@ function sidebar(path) {
       } }, icon(g.icon), h('span', {}, g.label), icon('chevron', 'chev')),
       h('ul', { id, hidden: !isOpen }, g.items.map(item)));
   };
+  // Section headings: the current environment's pages first, then shared and admin pages.
+  const SECTION = { env: 'Environments', registries: 'Environments', users: 'Administration', settings: 'Administration', log: 'Administration' };
+  let last = null;
+  const RANK = { Environments: 1, Administration: 2 };
+  const secOf = (g) => SECTION[g.id] || ctx.env?.Name || 'Environment';
+  const sectioned = [...groups].sort((x, y) => (RANK[secOf(x)] || 0) - (RANK[secOf(y)] || 0)).flatMap((g) => {
+    const sec = secOf(g);
+    const out = sec === last ? [] : [h('li', { class: 'sec', role: 'presentation' }, sec)];
+    last = sec;
+    return [...out, group(g)];
+  });
   return h('nav', { class: 'sidebar', 'aria-label': 'Main' },
-    h('a', { class: 'brand', href: '#/dashboard' }, icon('box', 'lg'), h('span', {}, 'rdockr')),
+    h('a', { class: 'brand', href: '#/dashboard' }, h('span', { class: 'mark', 'aria-hidden': 'true' }, 'r'), h('span', {}, 'rdockr')),
     h('ul', { class: 'groups' },
       favItems.length ? group({ id: 'favs', label: 'Favorites', icon: 'star', items: favItems }) : null,
-      groups.map(group)));
+      sectioned));
 }
 
 const main = h('main', { class: 'content', id: 'content', tabindex: '-1' });
@@ -227,6 +238,9 @@ export async function route() {
     clear(main, page);
     try { await r.render(page, { ...params, query, ctx }); } catch (e) { notify(e.message, 'err'); page.append(h('p', { class: 'error' }, e.message)); }
     if (!page.querySelector('h1')) page.prepend(h('h1', {}, r.title || ''));
+    const trail = (r.title || '').split(' › ').slice(0, -1);
+    if (ctx.env && !['/environments', '/groups', '/tags', '/registries'].includes(r.path) && !/^\/(users|teams|access|settings|log)/.test(r.path)) trail.unshift(ctx.env.Name);
+    if (trail.length) page.prepend(h('nav', { class: 'crumbs', 'aria-label': 'Breadcrumb' }, trail.map((t) => h('span', {}, t))));
     return;
   }
   clear(main, h('div', { class: 'page' }, h('h1', {}, 'Not found'), h('p', {}, path)));
