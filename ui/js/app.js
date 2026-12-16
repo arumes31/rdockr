@@ -187,7 +187,7 @@ function sidebar(path) {
   let last = null;
   const RANK = { Environments: 1, Administration: 2 };
   const secOf = (g) => SECTION[g.id] || ctx.env?.Name || 'Environment';
-  const sectioned = [...groups].sort((x, y) => (RANK[secOf(x)] || 0) - (RANK[secOf(y)] || 0)).flatMap((g) => {
+  const sectioned = [...groups].sort((x, y) => (RANK[SECTION[x.id]] || 0) - (RANK[SECTION[y.id]] || 0)).flatMap((g) => {
     const sec = secOf(g);
     const out = sec === last ? [] : [h('li', { class: 'sec', role: 'presentation' }, sec)];
     last = sec;

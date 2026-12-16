@@ -199,7 +199,9 @@ async fn bind(listen: &str) -> tokio::net::TcpListener {
         Err(e) => match listen.strip_prefix("[::]:") {
             Some(port) => tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
                 .await
-                .expect("bind agent"),
+                .unwrap_or_else(|e4| {
+                    panic!("bind agent on {listen}: {e}; on 0.0.0.0:{port}: {e4}")
+                }),
             None => panic!("bind agent on {listen}: {e}"),
         },
     }

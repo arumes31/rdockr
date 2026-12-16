@@ -33,6 +33,13 @@ export function applyFilters(rows, columns, filters) {
   }));
 }
 
+/** Rows a list shows after its quick-filter chip test, column filters and search text q. */
+export function visibleRows(rows, columns, { chip, filters = {}, q = '' } = {}) {
+  const needle = q.trim().toLowerCase();
+  return applyFilters(chip ? rows.filter(chip) : rows, columns, filters)
+    .filter((r) => !needle || columns.some((c) => String(c.text ? c.text(r) : r[c.key] ?? '').toLowerCase().includes(needle)));
+}
+
 /** Groups rows by key(row) into [{ name, rows }], groups sorted by name, '' last. */
 export function groupRows(rows, key) {
   const m = new Map();
