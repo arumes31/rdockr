@@ -163,18 +163,18 @@ Then use `rdockr:local` as the image above. Development setup: [docs/development
 
 All settings are optional environment variables, set in `.env`.
 
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `DOCKER_GID` | `0` | Compose only: group id of the Docker socket. |
-| `RDOCKR_ADDR` | `0.0.0.0:9000` | Listen address of the UI and API. |
-| `RDOCKR_DATA` | `/data` | Data directory. |
-| `RDOCKR_PUBLIC` | `/public` | Web UI files. |
-| `RDOCKR_TEMPLATES_URL` | built-in list | App templates JSON URL; the `TemplatesURL` setting wins. |
-| `RDOCKR_KUBECONFIG` | unset | Kubeconfig for the local Kubernetes environment. |
-| `RDOCKR_KUBECTL` | `kubectl` | kubectl binary (bundled). |
-| `KUBECTL_SHELL_IMAGE` | built-in | Image of the browser kubectl shell pod. |
+| Variable | Default | Required | Description |
+| --- | --- | --- | --- |
+| `DOCKER_GID` | `0` | no | Compose only: group id of the Docker socket. |
+| `RDOCKR_ADDR` | `0.0.0.0:9000` | no | Listen address of the UI and API. |
+| `RDOCKR_DATA` | `/data` | no | Data directory. |
+| `RDOCKR_PUBLIC` | `/public` | no | Web UI files. |
+| `RDOCKR_TEMPLATES_URL` | built-in list | no | App templates JSON URL; the `TemplatesURL` setting wins. |
+| `RDOCKR_KUBECONFIG` | unset | no | Kubeconfig for the local Kubernetes environment. |
+| `RDOCKR_KUBECTL` | `kubectl` | no | kubectl binary (bundled). |
+| `KUBECTL_SHELL_IMAGE` | built-in | no | Image of the browser kubectl shell pod. |
 
-The Edge tunnel always listens on port 8000. Details: [docs/configuration.md](docs/configuration.md).
+Agent mode (`rdockr agent`) reads `AGENT_LISTEN`, `AGENT_ALLOW`, `AGENT_SAN` and `AGENT_MASTER_FINGERPRINT` from the agent container's own `environment:`, not from the server's `.env`; see [docs/agent.md](docs/agent.md). The Edge tunnel always listens on port 8000. Details: [docs/configuration.md](docs/configuration.md).
 
 ## Documentation
 
