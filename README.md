@@ -174,7 +174,7 @@ All settings are optional environment variables, set in `.env`.
 | `RDOCKR_KUBECTL` | `kubectl` | no | kubectl binary (bundled). |
 | `KUBECTL_SHELL_IMAGE` | built-in | no | Image of the browser kubectl shell pod. |
 
-Agent mode (`rdockr agent`) reads `AGENT_LISTEN`, `AGENT_ALLOW`, `AGENT_SAN` and `AGENT_MASTER_FINGERPRINT`; see [docs/agent.md](docs/agent.md). The Edge tunnel always listens on port 8000. Details: [docs/configuration.md](docs/configuration.md).
+Agent mode (`rdockr agent`) reads `AGENT_LISTEN`, `AGENT_ALLOW`, `AGENT_SAN` and `AGENT_MASTER_FINGERPRINT` from the agent container's own `environment:`, not from the server's `.env`; see [docs/agent.md](docs/agent.md). The Edge tunnel always listens on port 8000. Details: [docs/configuration.md](docs/configuration.md).
 
 ## Documentation
 
