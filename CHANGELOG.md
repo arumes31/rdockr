@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `rdockr agent`: serves a host's Docker socket over mutual TLS, only to Tailscale and private
+  addresses, locked to the first (or a pre-set) master certificate. See docs/agent.md.
+- Compose stacks, the container console and status snapshots on remote `tcp://` environments.
+
 ## [0.1.0] - 2026-12-15
 
 ### Added

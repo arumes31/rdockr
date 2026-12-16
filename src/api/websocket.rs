@@ -41,7 +41,7 @@ pub fn valid_id(id: &str) -> bool {
         && !id.starts_with('.')
 }
 
-fn engine_socket(s: &AppState, mut headers: HeaderMap, p: &Params) -> ApiResult<String> {
+fn engine_socket(s: &AppState, mut headers: HeaderMap, p: &Params) -> ApiResult<serde_json::Value> {
     if let Some(t) = &p.token {
         let v = format!("Bearer {t}")
             .parse()
@@ -60,7 +60,12 @@ fn engine_socket(s: &AppState, mut headers: HeaderMap, p: &Params) -> ApiResult<
     if !valid_id(&p.id) {
         return Err(bad_request("Invalid identifier"));
     }
-    socket_of(&endpoints::load(s, p.endpoint_id)?)
+    let e = endpoints::load(s, p.endpoint_id)?;
+    // Local sockets and remote tcp:// engines; Edge has no hijack through its tunnel yet.
+    if e["Type"] == super::edge::EDGE_DOCKER {
+        socket_of(&e)?;
+    }
+    Ok(e)
 }
 
 async fn exec(
@@ -91,7 +96,7 @@ async fn attach(
     Ok(ws.on_upgrade(move |w| bridge(w, socket, path, String::new())))
 }
 
-async fn bridge(mut ws: WebSocket, socket: String, path: String, body: String) {
+async fn bridge(mut ws: WebSocket, socket: serde_json::Value, path: String, body: String) {
     let io = match crate::docker::hijack(&socket, &path, body).await {
         Ok(io) => io,
         Err(e) => {

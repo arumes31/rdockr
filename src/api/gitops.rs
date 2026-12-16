@@ -211,7 +211,7 @@ pub(super) async fn run(mut cmd: Command, what: &str, limit: Duration) -> ApiRes
 }
 
 /// Points `docker` at the environment's engine, TLS included.
-fn target(cmd: &mut Command, endpoint: &Value) {
+pub(super) fn target(cmd: &mut Command, endpoint: &Value) {
     let url = endpoint["URL"].as_str().unwrap_or("");
     cmd.env("DOCKER_HOST", url);
     if url.starts_with("tcp://") && endpoint["TLSConfig"]["TLS"] == true {

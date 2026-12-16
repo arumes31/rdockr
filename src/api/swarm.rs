@@ -223,8 +223,13 @@ pub(super) async fn stack_deploy(
     }
 }
 
-async fn docker_get(socket: &str, path: &str) -> Option<Value> {
-    let res = crate::docker::forward(socket, path, Request::new(Body::empty())).await;
+async fn docker_get(e: &Value, path: &str) -> Option<Value> {
+    let req = Request::new(Body::empty());
+    let url = e["URL"].as_str()?;
+    let res = match url.strip_prefix("unix://") {
+        Some(sock) => crate::docker::forward(sock, path, req).await,
+        None => crate::docker::forward_tcp(url, &e["TLSConfig"], path, req).await,
+    };
     if !res.status().is_success() {
         return None;
     }
@@ -237,7 +242,7 @@ fn count(v: &Option<Value>) -> usize {
 }
 
 /// Builds a Docker snapshot in the stored endpoint shape, or None if the engine is unreachable.
-pub async fn take_snapshot(socket: &str) -> Option<Value> {
+pub async fn take_snapshot(socket: &Value) -> Option<Value> {
     let info = docker_get(socket, "/info").await?;
     let version = docker_get(socket, "/version").await.unwrap_or(Value::Null);
     let containers = docker_get(socket, "/containers/json?all=1").await;
@@ -301,10 +306,12 @@ pub async fn take_snapshot(socket: &str) -> Option<Value> {
 /// Snapshots one environment and stores the result (Status 1 = up, 2 = down).
 pub async fn snapshot_endpoint(s: &AppState, id: i64) -> ApiResult<()> {
     let e = endpoints::load(s, id)?;
-    let snap = match socket_of(&e) {
-        Ok(sock) => take_snapshot(&sock).await,
-        Err(_) => return Ok(()), // shortcut: only unix-socket environments are snapshotted.
-    };
+    // Docker API environments only: a local socket or a remote tcp:// engine.
+    let url = e["URL"].as_str().unwrap_or_default();
+    if e["Type"] != 1 || !(url.starts_with("unix://") || url.starts_with("tcp://")) {
+        return Ok(());
+    }
+    let snap = take_snapshot(&e).await;
     let conn = s.db.lock().unwrap();
     // Reload under the lock so a concurrent edit of the environment is not overwritten.
     let Some(mut e) = db::get(&conn, endpoints::BUCKET, id)? else {
