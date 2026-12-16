@@ -17,7 +17,7 @@
 :root {
   /* palette: Forest #1f6f43, Teal #0f6670, Navy #1e3a5f, Graphite #2b2f36, Burgundy #7a2135,
      Indigo #3b3a8f, Steel #35556e, Olive #4d5a1e, Plum #5b2a6e, Rust #8a3b12 */
-  --bar: #3b82f6;                                   /* bar / accent */
+  --bar: #2563eb;                                   /* bar / accent */
   --bar-dark: color-mix(in srgb, var(--bar) 75%, #000);
   --bar-light: color-mix(in srgb, var(--bar) 12%, #fff); /* tint */
   /* font: "Inter" | "IBM Plex Sans" | "Source Sans 3" | "Roboto Condensed" | "Space Grotesk" */
