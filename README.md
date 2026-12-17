@@ -14,7 +14,10 @@
 [![Release][release-badge]][release] [![CI][ci-badge]][ci] [![License][license-badge]](LICENSE) [![GHCR][ghcr-badge]][ghcr] [![Stars][stars-badge]][stars]
 
 <!-- Demo video: replace with the uploaded demo.mp4 URL, e.g. https://github.com/user-attachments/assets/<id> -->
-<img alt="Walkthrough: first login, dashboard, containers, a container's details, images, environments and users (dark theme)" src=".github/assets/demo.webp" width="100%">
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset=".github/assets/screenshots/dashboard.png">
+  <img alt="Walkthrough: first login, dashboard, containers, a container's details, images, environments and users (dark theme)" src=".github/assets/demo.webp" width="100%">
+</picture>
 
 </div>
 
@@ -65,9 +68,12 @@ Stacks deploy from a compose file or a git repository, and every change lands in
 
 ## Quick start
 
+Run this in a fresh directory with Docker Engine and Compose installed. The setup
+mounts the local Docker socket; only give access to administrators you trust.
+
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/arumes31/rdockr/main/docker-compose.yml
-echo "DOCKER_GID=$(docker run --rm -v /var/run/docker.sock:/s alpine stat -c %g /s)" > .env
+gid=$(docker run --rm -v /var/run/docker.sock:/s alpine stat -c %g /s) && printf 'DOCKER_GID=%s\n' "$gid" > .env
 docker compose up -d --wait && docker logs rdockr 2>&1 | grep setup_token
 ```
 
