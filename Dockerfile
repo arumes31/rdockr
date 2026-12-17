@@ -23,6 +23,8 @@ COPY --from=registry.k8s.io/kubectl:v1.35.9 /bin/kubectl /usr/local/bin/kubectl
 # git for GitOps stacks; ca-certificates for https remotes and templates; curl for HEALTHCHECK.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates curl \
+ && apt-get install -y --no-install-recommends --only-upgrade \
+         libc-bin libc6 libzstd1 login.defs passwd \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --uid 10001 --create-home --home-dir /home/rdockr --shell /usr/sbin/nologin rdockr \
  && mkdir /data && chown rdockr:rdockr /data
