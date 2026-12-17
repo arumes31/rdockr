@@ -20,7 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - New UI layout: sidebar sections with nested submenus, stack group header rows, outlined state
   pills, near-black dark surface, blue accent, IBM Plex Sans.
 - Remote `tcp://` environment addresses are parsed strictly: an invalid port is an error instead of
-  falling back to the default port. Bracketed and bare IPv6 addresses are supported.
+  falling back to the default port. IPv6 addresses go in brackets (`tcp://[fd00::1]:2376`).
 
 ### Fixed
 
