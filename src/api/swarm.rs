@@ -244,10 +244,14 @@ fn count(v: &Option<Value>) -> usize {
 /// Builds a Docker snapshot in the stored endpoint shape, or None if the engine is unreachable.
 pub async fn take_snapshot(socket: &Value) -> Option<Value> {
     let info = docker_get(socket, "/info").await?;
-    let version = docker_get(socket, "/version").await.unwrap_or(Value::Null);
-    let containers = docker_get(socket, "/containers/json?all=1").await;
-    let images = docker_get(socket, "/images/json").await;
-    let volumes = docker_get(socket, "/volumes").await;
+    // Together, not one after another: a slow engine then costs its slowest answer, not the sum.
+    let (version, containers, images, volumes) = tokio::join!(
+        docker_get(socket, "/version"),
+        docker_get(socket, "/containers/json?all=1"),
+        docker_get(socket, "/images/json"),
+        docker_get(socket, "/volumes"),
+    );
+    let version = version.unwrap_or(Value::Null);
     let swarm = info["Swarm"]["ControlAvailable"].as_bool().unwrap_or(false);
     let (services, nodes) = if swarm {
         (
@@ -312,7 +316,8 @@ pub async fn snapshot_endpoint(s: &AppState, id: i64) -> ApiResult<()> {
         return Ok(());
     }
     // A remote engine that accepts but never answers must not stall every later snapshot.
-    let snap = tokio::time::timeout(std::time::Duration::from_secs(60), take_snapshot(&e))
+    // Three minutes: an engine under heavy load can take over a minute and is still up.
+    let snap = tokio::time::timeout(std::time::Duration::from_secs(180), take_snapshot(&e))
         .await
         .ok()
         .flatten();
