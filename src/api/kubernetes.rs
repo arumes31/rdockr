@@ -109,41 +109,31 @@ pub async fn cluster_of(s: &AppState, id: i64) -> ApiResult<kube::Target> {
     }
 }
 
-/// Pings `https://{url}/ping` (self-signed, so unverified)
-/// and returns the URL without `tcp://` and the agent version. Only Kubernetes agents are
-/// supported; a Docker agent answers 501.
+/// Pings the direct agent through verified TLS and reads its Kubernetes identity.
 pub async fn agent_ping(url: &str) -> ApiResult<(String, String)> {
     let host = url
         .trim_start_matches("tcp://")
         .trim_start_matches("https://");
-    let res = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
-        .timeout(std::time::Duration::from_secs(3))
-        .build()
-        .map_err(internal)?
-        .get(format!("https://{host}/ping"))
-        .send()
-        .await
-        .map_err(|e| {
-            err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Unable to get environment type",
-                &e.to_string(),
-            )
-        })?;
+    let (status, headers) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        kube::agent_status(&kube::agent(host)),
+    )
+    .await
+    .map_err(|_| bad_agent_probe("TLS discovery timed out"))?
+    .map_err(|e| bad_agent_probe(&e.to_string()))?;
     let header = |k: &str| {
-        res.headers()
+        headers
             .get(k)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string()
     };
     let (version, platform) = (header("Rdockr-Agent"), header("Rdockr-Agent-Platform"));
-    if res.status() != StatusCode::NO_CONTENT || version.is_empty() {
+    if status != StatusCode::NO_CONTENT || version.is_empty() {
         return Err(err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Unable to get environment type",
-            &format!("Failed request with status {}", res.status().as_u16()),
+            &format!("Failed request with status {}", status.as_u16()),
         ));
     }
     // Agent platform 2 = Kubernetes.
@@ -155,6 +145,14 @@ pub async fn agent_ping(url: &str) -> ApiResult<(String, String)> {
         ));
     }
     Ok((host.to_string(), version))
+}
+
+fn bad_agent_probe(detail: &str) -> super::ApiError {
+    err(
+        StatusCode::BAD_GATEWAY,
+        "Unable to verify Kubernetes agent",
+        detail,
+    )
 }
 
 async fn proxy(

@@ -190,7 +190,7 @@ async fn create(
         }
         "2" => {
             let mut e = new_endpoint(name, super::kubernetes::AGENT_KUBE, &url);
-            e["TLSConfig"] = json!({"TLS": true, "TLSSkipVerify": true});
+            e["TLSConfig"] = json!({"TLS": true, "TLSSkipVerify": false});
             e["Agent"] = json!({ "Version": agent_version });
             db::insert(&conn, BUCKET, &mut e)?;
             return Ok(Json(e));

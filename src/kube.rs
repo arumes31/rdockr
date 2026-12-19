@@ -187,9 +187,27 @@ pub async fn send(
     Ok((status, serde_json::from_slice(&bytes).unwrap_or_default()))
 }
 
+/// Operator-supplied roots for direct remote agents. Never learn them from the peer.
+fn agent_credentials(path: Option<std::ffi::OsString>) -> Result<Creds, BoxError> {
+    let path = path.ok_or("direct Kubernetes agents require RDOCKR_KUBE_AGENT_CA_FILE")?;
+    let ca =
+        std::fs::read(path).map_err(|e| format!("cannot read Kubernetes agent CA bundle: {e}"))?;
+    Ok(Creds {
+        ca: Some(ca),
+        ..Default::default()
+    })
+}
+
 /// Opens a (TLS) connection to the target; returns the stream, the host header value and the
 /// path prefix requests need on that target.
 pub async fn connect(t: &Target) -> Result<(Box<dyn Io>, String, &'static str), BoxError> {
+    connect_with_agent_ca(t, std::env::var_os("RDOCKR_KUBE_AGENT_CA_FILE")).await
+}
+
+async fn connect_with_agent_ca(
+    t: &Target,
+    agent_ca: Option<std::ffi::OsString>,
+) -> Result<(Box<dyn Io>, String, &'static str), BoxError> {
     let (base, creds, prefix) = match t {
         Target::Local { base, creds } => (base, Some(creds), ""),
         Target::Agent { base, .. } => (base, None, "/kubernetes"),
@@ -200,25 +218,58 @@ pub async fn connect(t: &Target) -> Result<(Box<dyn Io>, String, &'static str), 
         Some("http") => false,
         _ => return Err("cluster URL must be http:// or https://".into()),
     };
-    let host = uri.host().ok_or("cluster URL has no host")?.to_string();
+    let host = uri.host().ok_or("cluster URL has no host")?;
+    let dial_host = host.trim_matches(['[', ']']);
+    let authority = uri
+        .authority()
+        .ok_or("cluster URL has no authority")?
+        .to_string();
     let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
-    let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
-    let authority = format!("{host}:{port}");
+
+    let mut connector = None;
+    if matches!(t, Target::Agent { .. }) {
+        if authority.contains('@') || uri.path() != "/" || uri.query().is_some() {
+            return Err("agent URL must contain just a host and optional port".into());
+        }
+        if tls {
+            let trust = agent_credentials(agent_ca)?;
+            connector = Some(tls_connector(&trust)?);
+        } else if !dial_host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+        {
+            // HTTP is only used inside the authenticated Edge tunnel.
+            return Err("unencrypted Kubernetes agents require a local Edge tunnel".into());
+        }
+    }
+    let tcp = tokio::net::TcpStream::connect((dial_host, port)).await?;
     if !tls {
         return Ok((Box::new(tcp), authority, prefix));
     }
-    // Agents are reached with InsecureSkipVerify (the agent's cert is self-signed).
-    let default = Creds {
-        insecure: true,
-        ..Default::default()
+    let connector = match connector {
+        Some(c) => c,
+        None => tls_connector(creds.ok_or("missing TLS credentials")?)?,
     };
-    let stream = tls_connector(creds.unwrap_or(&default))?
+    let stream = connector
         .connect(
-            rustls::pki_types::ServerName::try_from(host.trim_matches(['[', ']']).to_string())?,
+            rustls::pki_types::ServerName::try_from(dial_host.to_string())?,
             tcp,
         )
         .await?;
     Ok((Box::new(stream), authority, prefix))
+}
+
+/// The discovery probe uses the same verified direct transport as credential-bearing requests.
+pub async fn agent_status(t: &Target) -> Result<(StatusCode, axum::http::HeaderMap), BoxError> {
+    let (io, authority, _) = connect(t).await?;
+    let req = Request::builder()
+        .uri("/ping")
+        .header("host", authority)
+        .body(Body::empty())?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
+    tokio::spawn(conn);
+    let response = sender.send_request(req).await?;
+    Ok((response.status(), response.headers().clone()))
 }
 
 /// Sets the request's target credentials: the bearer token for a cluster, the signature
@@ -303,6 +354,9 @@ pub fn tls_connector(c: &Creds) -> Result<tokio_rustls::TlsConnector, BoxError> 
         for cert in CertificateDer::pem_slice_iter(c.ca.as_deref().unwrap_or_default()) {
             roots.add(cert?)?;
         }
+        if roots.is_empty() {
+            return Err("no trusted Kubernetes CA certificates".into());
+        }
         builder.with_root_certificates(roots)
     };
     let config = match (&c.cert, &c.key) {
@@ -364,6 +418,67 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn direct_agent_tls_needs_operator_roots() {
+        let target = super::agent("127.0.0.1:1234");
+        let err = super::connect_with_agent_ca(&target, None)
+            .await
+            .err()
+            .expect("unconfigured direct agent must fail");
+        assert!(err.to_string().contains("RDOCKR_KUBE_AGENT_CA_FILE"));
+    }
+
+    #[tokio::test]
+    async fn direct_agent_tls_checks_the_peer() {
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+        use std::{ffi::OsString, sync::Arc};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let other_cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let paths = (
+            std::env::temp_dir().join(format!("rdockr-test-{}.pem", uuid::Uuid::new_v4())),
+            std::env::temp_dir().join(format!("rdockr-test-{}.pem", uuid::Uuid::new_v4())),
+        );
+        std::fs::write(&paths.0, cert.cert.pem()).unwrap();
+        std::fs::write(&paths.1, other_cert.cert.pem()).unwrap();
+
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let peer = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let _ = acceptor.accept(stream).await;
+            }
+        });
+        let result = async {
+            let target = super::agent(&format!("127.0.0.1:{port}"));
+            let trusted = super::connect_with_agent_ca(&target, Some(OsString::from(&paths.0)))
+                .await
+                .is_ok();
+            let unrelated = super::connect_with_agent_ca(&target, Some(OsString::from(&paths.1)))
+                .await
+                .is_ok();
+            (trusted, unrelated)
+        };
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(5), result).await;
+        peer.abort();
+        let _ = std::fs::remove_file(paths.0);
+        let _ = std::fs::remove_file(paths.1);
+        assert_eq!(observed.unwrap(), (true, false));
+    }
+
     use super::*;
 
     #[test]
