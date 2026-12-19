@@ -239,7 +239,8 @@ pub async fn forward(
                 return inspect(&ctx, kind, &target, req).await;
             }
             if kind == rc_type::CONTAINER && p.get(2) == Some(&"exec") {
-                let (req, body) = buffer_json(req).await?;
+                let (req, body) = checked_json(req).await?;
+                canonical_keys(&body, EXEC_FIELDS)?;
                 if body["Privileged"] == true
                     && !allowed(endpoint, "allowPrivilegedModeForRegularUsers")
                 {
@@ -263,7 +264,8 @@ pub async fn forward(
         }
         Rule::NetworkConnect(id) => {
             ctx.require(rc_type::NETWORK, id).await?;
-            let (req, body) = buffer_json(req).await?;
+            let (req, body) = checked_json(req).await?;
+            canonical_keys(&body, NETWORK_CONNECT_FIELDS)?;
             ctx.require(rc_type::CONTAINER, body["Container"].as_str().unwrap_or(""))
                 .await?;
             Ok(super::docker::send(s, endpoint, &target, req).await)
@@ -283,6 +285,87 @@ async fn buffer_json(req: Request<Body>) -> ApiResult<(Request<Body>, Value)> {
         serde_json::from_slice(&bytes).map_err(|e| bad_request(&e.to_string()))?
     };
     Ok((Request::from_parts(parts, Body::from(bytes)), v))
+}
+
+/// Forward the same JSON object the authorization checks read, not the original
+/// encoding. In particular, Docker must never interpret repeated fields differently.
+async fn checked_json(req: Request<Body>) -> ApiResult<(Request<Body>, Value)> {
+    let (req, value) = buffer_json(req).await?;
+    if !value.is_object() {
+        return Err(bad_request("Docker request body must be an object"));
+    }
+    let (mut parts, _) = req.into_parts();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.remove(header::TRANSFER_ENCODING);
+    parts.headers.remove(header::CONTENT_ENCODING);
+    Ok((
+        Request::from_parts(parts, Body::from(value.to_string())),
+        value,
+    ))
+}
+
+const EXEC_FIELDS: &[&str] = &["Privileged"];
+const NETWORK_CONNECT_FIELDS: &[&str] = &["Container"];
+const VOLUME_FIELDS: &[&str] = &["Name", "DriverOpts"];
+const CONTAINER_FIELDS: &[&str] = &["HostConfig", "NetworkingConfig"];
+const HOST_FIELDS: &[&str] = &[
+    "Privileged",
+    "Devices",
+    "DeviceRequests",
+    "DeviceCgroupRules",
+    "CapAdd",
+    "Sysctls",
+    "SecurityOpt",
+    "MaskedPaths",
+    "ReadonlyPaths",
+    "Runtime",
+    "CgroupParent",
+    "NetworkMode",
+    "Links",
+    "PidMode",
+    "IpcMode",
+    "UTSMode",
+    "UsernsMode",
+    "CgroupnsMode",
+    "VolumesFrom",
+    "Binds",
+    "Mounts",
+];
+
+/// Docker's Go decoder matches case variants; the authorization checks below
+/// use exact keys. Only inspect structural maps, not caller-defined map entries
+/// such as labels or the network names in EndpointsConfig.
+fn canonical_keys(value: &Value, fields: &[&str]) -> ApiResult<()> {
+    if let Some(fields_in_request) = value.as_object() {
+        for key in fields_in_request.keys() {
+            if !key.is_ascii()
+                || fields
+                    .iter()
+                    .any(|field| key != *field && key.eq_ignore_ascii_case(field))
+            {
+                return Err(bad_request("Noncanonical Docker request field"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn container_keys(value: &Value) -> ApiResult<()> {
+    canonical_keys(value, CONTAINER_FIELDS)?;
+    let host = &value["HostConfig"];
+    canonical_keys(host, HOST_FIELDS)?;
+    for mount in host["Mounts"].as_array().into_iter().flatten() {
+        canonical_keys(mount, &["Type", "Source", "VolumeOptions"])?;
+        canonical_keys(&mount["VolumeOptions"], &["DriverConfig"])?;
+    }
+    let networking = &value["NetworkingConfig"];
+    canonical_keys(networking, &["EndpointsConfig"])?;
+    if let Some(endpoints) = networking["EndpointsConfig"].as_object() {
+        for endpoint in endpoints.values() {
+            canonical_keys(endpoint, &["Links"])?;
+        }
+    }
+    Ok(())
 }
 
 async fn read_json(res: Response) -> ApiResult<(StatusCode, Value)> {
@@ -526,10 +609,20 @@ async fn create(
     target: &str,
     req: Request<Body>,
 ) -> ApiResult<Response> {
-    let (req, body) = buffer_json(req).await?;
+    let (req, body) = if ctx.c.is_admin() {
+        buffer_json(req).await?
+    } else {
+        checked_json(req).await?
+    };
+    if !ctx.c.is_admin() && kind == rc_type::VOLUME {
+        canonical_keys(&body, VOLUME_FIELDS)?;
+    }
     match kind {
         _ if ctx.c.is_admin() => {}
-        rc_type::CONTAINER => check_container(ctx, endpoint, &body).await?,
+        rc_type::CONTAINER => {
+            container_keys(&body)?;
+            check_container(ctx, endpoint, &body).await?;
+        }
         // Local-driver options can bind a host path into the volume.
         rc_type::VOLUME
             if non_empty(&body["DriverOpts"])
@@ -637,6 +730,33 @@ mod tests {
         ] {
             assert_eq!(c(m.clone(), p, q), "Deny", "{m} {p}");
         }
+    }
+
+    #[test]
+    fn authorized_json_fields_are_canonical() {
+        assert!(canonical_keys(&json!({"Name": "demo"}), VOLUME_FIELDS).is_ok());
+        assert!(canonical_keys(&json!({"name": "demo"}), VOLUME_FIELDS).is_err());
+        assert!(
+            container_keys(&json!({
+                "NetworkingConfig": {"EndpointsConfig": {"test-network": {}}},
+                "Labels": {"example.test/例": "x"}
+            }))
+            .is_ok()
+        );
+        assert!(container_keys(&json!({"NetworkingConfig": {"endpointsconfig": {}}})).is_err());
+    }
+
+    #[tokio::test]
+    async fn forward_only_the_parsed_json_representation() {
+        let req = Request::builder()
+            .header(header::CONTENT_LENGTH, "23")
+            .body(Body::from(r#"{"Name":"a","Name":"b"}"#))
+            .unwrap();
+        let (req, parsed) = checked_json(req).await.unwrap();
+        assert!(!req.headers().contains_key(header::CONTENT_LENGTH));
+        assert_eq!(parsed, json!({"Name": "b"}));
+        let body = to_bytes(req.into_body(), MAX_BODY).await.unwrap();
+        assert_eq!(body.as_ref(), br#"{"Name":"b"}"#);
     }
 
     /// A tiny Docker engine: containers c1, c2; volumes v1, v2; engine id ENG.
@@ -838,6 +958,20 @@ mod tests {
                 "bob {m} {p}: {st_}"
             );
         }
+
+        // A noncanonical, otherwise harmless option is rejected at the proxy.
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &d("volumes/create"),
+                Some(&bt),
+                json!({"name": "ordinary-test-volume"}),
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
 
         // Create: dangerous settings are refused, a plain container gets a private control.
         for hc in [
