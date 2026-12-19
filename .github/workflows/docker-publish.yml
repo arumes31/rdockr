@@ -3,6 +3,9 @@ on:
   push:
     branches: [main]
     tags: ["v*.*.*"]
+    # A publisher-only maintenance merge must not ship the unchanged runtime.
+    paths-ignore:
+      - ".github/workflows/docker-publish.yml"
   pull_request:
 permissions:
   contents: read
