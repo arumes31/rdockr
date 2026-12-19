@@ -63,6 +63,16 @@ pub fn new_endpoint(name: &str, kind: i64, url: &str) -> Value {
     })
 }
 
+fn public_endpoint(mut e: Value, c: &Claims) -> Value {
+    if !c.is_admin()
+        && let Some(object) = e.as_object_mut()
+    {
+        object.remove("EdgeID");
+        object.remove("EdgeKey");
+    }
+    e
+}
+
 /// Lists the environments the caller may use. shortcut: no paging, so the frontend's start/limit are
 /// ignored and the totals are the list size.
 async fn list(
@@ -77,7 +87,7 @@ async fn list(
             if e["EdgeCheckinInterval"] == 0 {
                 e["EdgeCheckinInterval"] = 5.into();
             }
-            out.push(e);
+            out.push(public_endpoint(e, &c));
         }
     }
     let n = out.len().to_string();
@@ -106,7 +116,7 @@ async fn get_one(
     Extension(c): Extension<Claims>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    load_for(&s, &c, id).map(Json)
+    load_for(&s, &c, id).map(|e| Json(public_endpoint(e, &c)))
 }
 
 /// Takes multipart form data. EndpointCreationType 1 = Docker API: a local
@@ -277,7 +287,17 @@ async fn remove(
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     require_admin(&c)?;
-    if db::delete(&s.db.lock().unwrap(), BUCKET, id)? {
+    let removed = {
+        let mut conn = s.db.lock().unwrap();
+        let tx = conn.transaction()?;
+        let removed = db::delete(&tx, BUCKET, id)?;
+        if removed {
+            db::delete(&tx, super::edge::CREDENTIALS, id)?;
+        }
+        tx.commit()?;
+        removed
+    };
+    if removed {
         let _ = std::fs::remove_dir_all(tls_dir(id));
         crate::tunnel::close(id);
         Ok(StatusCode::NO_CONTENT)
