@@ -1,6 +1,6 @@
 //! Settings-driven external authentication: LDAP (AuthenticationMethod 2) and OAuth (3).
 //! Settings live in the `settings` bucket, id 1.
-use super::{ApiResult, Claims, auth, err, internal, require_admin, users};
+use super::{ApiResult, Claims, auth, cookie_value, err, internal, require_admin, settings, users};
 use crate::{AppState, db};
 use axum::{
     Extension, Json, Router,
@@ -11,9 +11,19 @@ use axum::{
 };
 use ldap3::{LdapConnAsync, LdapConnSettings, Scope, SearchEntry, ldap_escape};
 use serde_json::{Value, json};
+use std::sync::OnceLock;
 use std::time::Duration;
 
-pub const SETTINGS_BUCKET: &str = "settings";
+fn oauth_http() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("oauth http client")
+    })
+}
 
 /// Routes that need no login (OAuth login redirect and code validation).
 pub fn open_routes() -> Router<AppState> {
@@ -27,12 +37,14 @@ const STATE_COOKIE: &str = "rdockr_oauth_state";
 
 /// Redirects to the provider's authorization URL with a fresh `state`, kept in a cookie.
 async fn oauth_login(State(st): State<AppState>) -> ApiResult<Response> {
-    let (settings, flag) = {
-        let c = st.db.lock().unwrap();
-        (settings(&c)?, auth::secure_flag(&c)?)
+    let (st, flag) = {
+        let c = st.db.lock().unwrap_or_else(|e| e.into_inner());
+        let st = settings::load(&c)?;
+        let flag = auth::secure_flag_from(&st);
+        (st, flag)
     };
-    let o = &settings["OAuthSettings"];
-    if auth_method(&settings) != 3 {
+    let o = &st["OAuthSettings"];
+    if auth_method(&st) != 3 {
         return Err(err(
             StatusCode::FORBIDDEN,
             "OAuth authentication is not enabled",
@@ -40,7 +52,9 @@ async fn oauth_login(State(st): State<AppState>) -> ApiResult<Response> {
         ));
     }
     let mut url = reqwest::Url::parse(s(o, "AuthorizationURI"))
-        .map_err(|_| super::bad_request("Invalid OAuth authorization URL"))?;
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .ok_or_else(|| super::bad_request("Invalid OAuth authorization URL"))?;
     let state = uuid::Uuid::new_v4().simple().to_string();
     url.query_pairs_mut()
         .append_pair("response_type", "code")
@@ -63,20 +77,11 @@ async fn oauth_login(State(st): State<AppState>) -> ApiResult<Response> {
 }
 
 fn state_cookie(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .find_map(|kv| kv.trim().strip_prefix(STATE_COOKIE)?.strip_prefix('='))
+    cookie_value(headers, STATE_COOKIE)
 }
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/api/ldap/check", post(ldap_check))
-}
-
-pub fn settings(c: &db::Db) -> rusqlite::Result<Value> {
-    Ok(db::get(c, SETTINGS_BUCKET, 1)?.unwrap_or(Value::Null))
 }
 
 pub fn auth_method(settings: &Value) -> i64 {
@@ -116,18 +121,30 @@ pub async fn external_login(
                 Ok(true) => {}
                 Ok(false) => return Err(invalid_credentials()),
                 Err(e) => {
+                    eprintln!("ldap login error: {e}");
                     return Err(err(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "Unable to authenticate user against LDAP",
-                        &e,
+                        "LDAP authentication failed",
                     ));
                 }
             }
-            match user {
-                Some(u) => Ok(u),
+            let conn = st.db.lock().unwrap_or_else(|e| e.into_inner());
+            let current_user = users::by_name(&conn, username)?.or(user);
+            match current_user {
+                Some(u) => {
+                    // Reject if the user was deleted while LDAP was running.
+                    if db::get(&conn, users::BUCKET, u["Id"].as_i64().unwrap_or(0))?.is_some() {
+                        Ok(u)
+                    } else if l["AutoCreateUsers"].as_bool().unwrap_or(false) {
+                        users::create(&conn, username, "", 2)
+                    } else {
+                        Err(invalid_credentials())
+                    }
+                }
                 None if l["AutoCreateUsers"].as_bool().unwrap_or(false) => {
                     // Empty hash: the account can never log in with an internal password.
-                    users::create(&st.db.lock().unwrap(), username, "", 2)
+                    users::create(&conn, username, "", 2)
                 }
                 None => Err(invalid_credentials()),
             }
@@ -191,6 +208,10 @@ pub async fn ldap_authenticate(l: &Value, username: &str, password: &str) -> Res
             .await
             .and_then(|r| r.success())
             .map_err(|e| format!("LDAP search failed: {e}"))?;
+        if entries.len() > 1 {
+            let _ = ldap.unbind().await;
+            return Err("LDAP search matched multiple users".into());
+        }
         if let Some(e) = entries.into_iter().next() {
             dn = Some(SearchEntry::construct(e).dn);
             break;
@@ -211,9 +232,12 @@ pub async fn ldap_authenticate(l: &Value, username: &str, password: &str) -> Res
 /// The UI never gets the stored password back, so an empty one means "keep the stored one",
 /// but only for the stored server and reader: never send it to another URL or DN.
 fn keep_stored_password(l: &mut Value, stored: &Value) {
+    let downgraded = (stored["TLSConfig"]["TLS"] == true && l["TLSConfig"]["TLS"] != true)
+        || (stored["StartTLS"] == true && l["StartTLS"] != true);
     if s(l, "Password").is_empty()
         && l["URL"] == stored["URL"]
         && l["ReaderDN"] == stored["ReaderDN"]
+        && !downgraded
     {
         l["Password"] = stored["Password"].clone();
     }
@@ -229,7 +253,7 @@ async fn ldap_check(
     if !l.is_object() {
         l = json!({});
     }
-    let stored = settings(&st.db.lock().unwrap())?;
+    let stored = settings::load(&st.db.lock().unwrap_or_else(|e| e.into_inner()))?;
     keep_stored_password(&mut l, &stored["LDAPSettings"]);
     let mut ldap = ldap_connect(&l).await.map_err(|e| {
         err(
@@ -252,10 +276,7 @@ fn oauth_failed(details: &str) -> super::ApiError {
 
 /// Exchanges the code for an access token, then reads the user identifier from the resource URL.
 async fn oauth_username(o: &Value, code: &str) -> Result<String, String> {
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let http = oauth_http();
     let mut form = vec![
         ("grant_type", "authorization_code"),
         ("code", code),
@@ -281,9 +302,13 @@ async fn oauth_username(o: &Value, code: &str) -> Result<String, String> {
         .ok()
         .and_then(|v| v["access_token"].as_str().map(str::to_string))
         .or_else(|| {
-            text.split('&')
-                .find_map(|kv| kv.strip_prefix("access_token="))
-                .map(str::to_string)
+            reqwest::Url::parse(&format!("http://x/?{text}"))
+                .ok()
+                .and_then(|u| {
+                    u.query_pairs()
+                        .find(|(k, _)| k == "access_token")
+                        .map(|(_, v)| v.into_owned())
+                })
         })
         .filter(|t| !t.is_empty())
         .ok_or("no access_token in token response")?;
@@ -314,8 +339,8 @@ async fn oauth_validate(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
-    let settings = settings(&st.db.lock().unwrap())?;
-    if auth_method(&settings) != 3 {
+    let cfg = settings::load(&st.db.lock().unwrap_or_else(|e| e.into_inner()))?;
+    if auth_method(&cfg) != 3 {
         return Err(err(
             StatusCode::FORBIDDEN,
             "OAuth authentication is not enabled",
@@ -331,31 +356,82 @@ async fn oauth_validate(
     if !state_cookie(&headers)
         .is_some_and(|c| !c.is_empty() && auth::constant_time_eq(c.as_bytes(), state.as_bytes()))
     {
+        super::activity::record(
+            &st,
+            "",
+            "oauth login failed",
+            "/api/auth/oauth/validate",
+            401,
+        );
         return Err(err(
             StatusCode::UNAUTHORIZED,
             "Invalid OAuth state",
             "Invalid OAuth state",
         ));
     }
-    let o = &settings["OAuthSettings"];
-    let name = oauth_username(o, code)
-        .await
-        .map_err(|e| oauth_failed(&e))?;
+    let o = &cfg["OAuthSettings"];
+    let name = match oauth_username(o, code).await {
+        Ok(n) => n,
+        Err(e) => {
+            super::activity::record(
+                &st,
+                "",
+                "oauth login failed",
+                "/api/auth/oauth/validate",
+                422,
+            );
+            return Err(oauth_failed(&e));
+        }
+    };
     let mut joined_team = false;
     let user = {
-        let c = st.db.lock().unwrap();
+        let c = st.db.lock().unwrap_or_else(|e| e.into_inner());
         match users::by_name(&c, &name)? {
+            // Never let OAuth log into a local-password administrator account (break-glass).
+            Some(u) if u["Role"] == 1 && !u["Password"].as_str().unwrap_or("").is_empty() => {
+                drop(c);
+                super::activity::record(
+                    &st,
+                    &name,
+                    "oauth login denied",
+                    "/api/auth/oauth/validate",
+                    403,
+                );
+                return Err(err(
+                    StatusCode::FORBIDDEN,
+                    "Local administrator accounts cannot log in through OAuth",
+                    "Access denied to resource",
+                ));
+            }
             Some(u) => u,
-            None if o["OAuthAutoCreateUsers"].as_bool().unwrap_or(false) => {
-                let u = users::create(&c, &name, "", 2)?;
-                if let Some(team) = o["DefaultTeamID"].as_i64().filter(|t| *t != 0) {
+            None if o["OAuthAutoCreateUsers"].as_bool().unwrap_or(false) => db::tx(&c, |c| {
+                let u =
+                    users::create(c, &name, "", 2).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                if let Some(team) = o["DefaultTeamID"].as_i64().filter(|t| *t != 0)
+                    && db::get(c, super::teams::BUCKET, team)?.is_some()
+                {
                     let mut m = json!({"UserID": u["Id"], "TeamID": team, "Role": 2});
-                    db::insert(&c, super::access::MEMBERSHIPS, &mut m)?;
+                    db::insert(c, super::access::MEMBERSHIPS, &mut m)?;
                     joined_team = true;
                 }
-                u
-            }
+                Ok(u)
+            })
+            .map_err(|_| {
+                err(
+                    StatusCode::CONFLICT,
+                    "Another user with the same username already exists",
+                    "User already exists",
+                )
+            })?,
             None => {
+                drop(c);
+                super::activity::record(
+                    &st,
+                    &name,
+                    "oauth login failed",
+                    "/api/auth/oauth/validate",
+                    403,
+                );
                 return Err(err(
                     StatusCode::FORBIDDEN,
                     "Account not created beforehand in rdockr and automatic user provisioning not enabled",
@@ -367,14 +443,13 @@ async fn oauth_validate(
     if joined_team {
         super::kube_access::reconcile(&st, None, None);
     }
-    let jwt = auth::issue_token(&st, &user).map_err(|e| internal(e.details))?;
-    let (cookie, flag) = {
-        let c = st.db.lock().unwrap();
-        let cookie = auth::session_cookie(&c, &jwt, super::settings::session_secs(&c)?)?;
-        (cookie, auth::secure_flag(&c)?)
-    };
+    let secs = settings::session_secs_from(&cfg);
+    let flag = auth::secure_flag_from(&cfg);
+    let jwt = auth::issue_token_with_ttl(&st, &user, secs, "default")?;
+    let cookie = auth::session_cookie_with_flag(&jwt, secs, flag);
     let clear =
         format!("{STATE_COOKIE}=; Path=/api/auth/oauth; HttpOnly; SameSite=Lax; Max-Age=0{flag}");
+    super::activity::record(&st, &name, "oauth login", "/api/auth/oauth/validate", 200);
     let mut res = ([(header::SET_COOKIE, cookie)], Json(json!({ "jwt": jwt }))).into_response();
     res.headers_mut()
         .append(header::SET_COOKIE, clear.parse().map_err(internal)?);
@@ -455,7 +530,17 @@ mod tests {
 
     fn app_with_settings(settings: Value) -> Router {
         let st = state(None);
-        db::put(&st.db.lock().unwrap(), SETTINGS_BUCKET, 1, &settings).unwrap();
+        {
+            let c = st.db.lock().unwrap();
+            db::put(
+                &c,
+                crate::api::teams::BUCKET,
+                5,
+                &json!({"Id": 5, "Name": "default", "TeamLeaders": []}),
+            )
+            .unwrap();
+            db::put(&c, settings::BUCKET, 1, &settings).unwrap();
+        }
         crate::api::router(st, "/nonexistent")
     }
 
@@ -576,7 +661,7 @@ mod tests {
         let st = state(None);
         db::put(
             &st.db.lock().unwrap(),
-            SETTINGS_BUCKET,
+            settings::BUCKET,
             1,
             &json!({"AuthenticationMethod": 2, "LDAPSettings": l}),
         )
@@ -610,7 +695,17 @@ mod tests {
             "ClientID":"cid","ClientSecret":"sec","AccessTokenURI": format!("{base}/token"),
             "ResourceURI": format!("{base}/user"),"RedirectURI":"http://x","UserIdentifier":"login",
             "OAuthAutoCreateUsers": true, "DefaultTeamID": 5}});
-        db::put(&st.db.lock().unwrap(), SETTINGS_BUCKET, 1, &settings).unwrap();
+        {
+            let c = st.db.lock().unwrap();
+            db::put(
+                &c,
+                crate::api::teams::BUCKET,
+                5,
+                &json!({"Id": 5, "Name": "default", "TeamLeaders": []}),
+            )
+            .unwrap();
+            db::put(&c, settings::BUCKET, 1, &settings).unwrap();
+        }
         let app = crate::api::router(st.clone(), "/nonexistent");
         let (s, _) = call_h(
             &app,
@@ -645,7 +740,7 @@ mod tests {
         {
             let c = st.db.lock().unwrap();
             users::create(&c, "bob", &hash, 2).unwrap();
-            db::put(&c, SETTINGS_BUCKET, 1, &json!({"AuthenticationMethod": 3})).unwrap();
+            db::put(&c, settings::BUCKET, 1, &json!({"AuthenticationMethod": 3})).unwrap();
         }
         login_as(&app, "admin", "averylongpassword").await;
         let (s, _) = call(

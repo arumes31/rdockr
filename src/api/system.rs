@@ -16,22 +16,25 @@ async fn status(State(s): State<AppState>) -> Json<Value> {
 }
 
 async fn public_settings(State(s): State<AppState>) -> super::ApiResult<Json<Value>> {
-    let st = super::settings::load(&s.db.lock().unwrap())?;
+    let st = super::settings::load(&s.db.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let checkin = st["EdgeAgentCheckinInterval"]
+        .as_i64()
+        .filter(|&i| i > 0)
+        .unwrap_or(5);
     Ok(Json(json!({
         "LogoURL": st["LogoURL"],
         "AuthenticationMethod": st["AuthenticationMethod"],
         "RequiredPasswordLength": st["InternalAuthSettings"]["RequiredPasswordLength"],
-        "GlobalDeploymentOptions": { "hideStacksFunctionality": false },
-        "EnableEdgeComputeFeatures": false,
+        "GlobalDeploymentOptions": st["GlobalDeploymentOptions"],
+        "EnableEdgeComputeFeatures": st["EnableEdgeComputeFeatures"],
         "Features": { "hsts": false },
         // Set only with OAuth on: the UI shows its OAuth login button then.
         "OAuthLoginURI": if st["AuthenticationMethod"] == 3 { "/api/auth/oauth/login" } else { "" },
-        "OAuthLogoutURI": "",
-        "KubeconfigExpiry": "0",
+        "OAuthLogoutURI": st["OAuthSettings"]["LogoutURI"].as_str().unwrap_or(""),
+        "KubeconfigExpiry": st["KubeconfigExpiry"].as_str().unwrap_or("0"),
         "TeamSync": false,
-        "Edge": { "PingInterval": 0, "SnapshotInterval": 0, "CommandInterval": 0, "CheckinInterval": 5 },
+        "Edge": { "PingInterval": 0, "SnapshotInterval": 0, "CommandInterval": 0, "CheckinInterval": checkin },
         "IsDockerDesktopExtension": false,
-        // Always true: setup-token mode is on by default.
-        "RequiresSetupToken": true,
+        "RequiresSetupToken": s.setup_token.is_some(),
     })))
 }
