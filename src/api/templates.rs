@@ -383,9 +383,13 @@ async fn file(State(s): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<
     let t = db::get(&s.db.lock().unwrap_or_else(|e| e.into_inner()), BUCKET, id)?
         .ok_or_else(template_not_found)?;
     let entry = t["EntryPoint"].as_str().unwrap_or(ENTRY_POINT);
-    let content = tokio::fs::read_to_string(dir(id).join(entry))
-        .await
-        .map_err(internal)?;
+    if !super::gitops::safe_relative(entry) {
+        return Err(bad_request("Invalid template file path"));
+    }
+    let base = dir(id);
+    let path = base.join(entry);
+    super::stacks::check_inside(&base, &path)?;
+    let content = tokio::fs::read_to_string(&path).await.map_err(internal)?;
     Ok(Json(json!({"FileContent": content})))
 }
 

@@ -13,11 +13,12 @@ use axum::{
     routing::post,
 };
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
-use serde_json::Value;
+use serde::Deserialize;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 const DB_FILE: &str = "rdockr.db";
+const MAX_BACKUP_REQ: usize = 64 * 1024;
 const MAX_RESTORE_UPLOAD: u64 = 512 << 20;
 const MAX_RESTORE_UNPACKED: u64 = 1 << 30;
 const MAX_RESTORE_ENTRIES: usize = 10_000;
@@ -58,16 +59,25 @@ fn no_encryption() -> super::ApiError {
     )
 }
 
+#[derive(Deserialize)]
+struct BackupReq {
+    #[serde(rename = "Password", default)]
+    password: String,
+}
+
 async fn backup(
     State(s): State<AppState>,
     Extension(c): Extension<Claims>,
     body: Bytes,
 ) -> ApiResult<Response> {
     require_admin(&c)?;
+    if body.len() > MAX_BACKUP_REQ {
+        return Err(bad_request("Backup request body too large"));
+    }
     if !body.is_empty() {
-        let p: Value = serde_json::from_slice(&body)
+        let p: Option<BackupReq> = serde_json::from_slice(&body)
             .map_err(|e| bad_request(&format!("Invalid backup request: {e}")))?;
-        if !p.is_null() && !p["Password"].as_str().unwrap_or("").is_empty() {
+        if p.is_some_and(|r| !r.password.is_empty()) {
             return Err(no_encryption());
         }
     }
