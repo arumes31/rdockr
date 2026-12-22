@@ -65,6 +65,10 @@ pub fn routes() -> Router<AppState> {
 pub(super) fn write_err(st: StatusCode, v: &Value, action: &str) -> ApiError {
     let d = v["message"].as_str().unwrap_or("").to_string();
     let (code, msg) = match st.as_u16() {
+        400 | 422 => (
+            StatusCode::BAD_REQUEST,
+            format!("unable to {action}, the Kubernetes API rejected it as invalid. Error: "),
+        ),
         401 | 403 => (
             StatusCode::FORBIDDEN,
             "unauthorized access to the Kubernetes API. Error: ".to_string(),
@@ -80,10 +84,6 @@ pub(super) fn write_err(st: StatusCode, v: &Value, action: &str) -> ApiError {
         404 => (
             StatusCode::NOT_FOUND,
             format!("unable to {action}, it does not exist. Error: "),
-        ),
-        422 => (
-            StatusCode::BAD_REQUEST,
-            format!("unable to {action}, the Kubernetes API rejected it as invalid. Error: "),
         ),
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -126,7 +126,7 @@ struct NamespaceDetails {
     owner: String,
 }
 
-/// A label value: runs of invalid characters become one '.', then trims `.-_`.
+/// A label value: runs of invalid characters become one '.', trimmed to 63 chars and `.-_`.
 pub(super) fn sanitize_label(v: &str) -> String {
     let mut out = String::new();
     let mut bad = false;
@@ -139,10 +139,12 @@ pub(super) fn sanitize_label(v: &str) -> String {
             bad = true;
         }
     }
-    out.trim_matches(['.', '-', '_']).to_string()
+    let trimmed = out.trim_matches(['.', '-', '_']);
+    let capped: String = trimmed.chars().take(63).collect();
+    capped.trim_matches(['.', '-', '_']).to_string()
 }
 
-/// A Kubernetes quantity, loosely: a decimal number with an optional SI or binary suffix.
+/// A Kubernetes quantity, loosely: a non-negative decimal number with an optional SI or binary suffix.
 pub(super) fn quantity_ok(v: &str) -> bool {
     let n = [
         "Ki", "Mi", "Gi", "Ti", "Pi", "Ei", "n", "u", "m", "k", "M", "G", "T", "P", "E",
@@ -150,7 +152,7 @@ pub(super) fn quantity_ok(v: &str) -> bool {
     .iter()
     .find_map(|s| v.strip_suffix(s))
     .unwrap_or(v);
-    !n.is_empty() && n.parse::<f64>().is_ok_and(|f| f.is_finite())
+    !n.is_empty() && n.parse::<f64>().is_ok_and(|f| f.is_finite() && f >= 0.0)
 }
 
 fn parse_details(body: &[u8], op: &str) -> ApiResult<NamespaceDetails> {
@@ -175,12 +177,20 @@ fn parse_details(body: &[u8], op: &str) -> ApiResult<NamespaceDetails> {
 }
 
 /// The namespace's resource quota `rdockr-rq-{name}`, removed when disabled.
-async fn apply_quota(t: &kube::Target, p: &NamespaceDetails, labels: &Value) -> ApiResult<()> {
-    let ns = encode(&p.name);
+async fn apply_quota(
+    t: &kube::Target,
+    p: &NamespaceDetails,
+    labels: &Value,
+    op: &str,
+) -> ApiResult<()> {
+    let ns = super::kubernetes::encode_seg(&p.name)?;
     let path = format!("/api/v1/namespaces/{ns}/resourcequotas/rdockr-rq-{ns}");
     let q = p.quota.as_ref().filter(|q| q.enabled);
     let Some(q) = q else {
-        let _ = send(t, "DELETE", &path, None).await?;
+        let (st, v) = send(t, "DELETE", &path, None).await?;
+        if !st.is_success() && st != StatusCode::NOT_FOUND {
+            return Err(write_err(st, &v, op));
+        }
         return Ok(());
     };
     let mut hard = json!({});
@@ -207,7 +217,7 @@ async fn apply_quota(t: &kube::Target, p: &NamespaceDetails, labels: &Value) -> 
         .await?;
     }
     if !st.is_success() {
-        return Err(write_err(st, &v, "create the namespace"));
+        return Err(write_err(st, &v, op));
     }
     Ok(())
 }
@@ -233,6 +243,7 @@ pub async fn create_namespace(
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
     let p = parse_details(&body, "namespace create")?;
+    let _ = super::kubernetes::encode_seg(&p.name)?;
     let t = cluster_for(&s, &c, id).await?.caller;
     let labels = ns_labels(&p);
     let ns = namespace_body(&p, &labels);
@@ -240,7 +251,7 @@ pub async fn create_namespace(
     if !st.is_success() {
         return Err(write_err(st, &v, "create the namespace"));
     }
-    apply_quota(&t, &p, &labels).await?;
+    apply_quota(&t, &p, &labels, "create the namespace").await?;
     Ok(Json(v))
 }
 
@@ -248,18 +259,22 @@ pub async fn create_namespace(
 pub async fn update_namespace(
     State(s): State<AppState>,
     Extension(c): Extension<Claims>,
-    Path((id, _ns)): Path<(i64, String)>,
+    Path((id, ns_param)): Path<(i64, String)>,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
     let p = parse_details(&body, "namespace update")?;
+    let enc = super::kubernetes::encode_seg(&p.name)?;
+    if !ns_param.is_empty() && p.name != ns_param {
+        return Err(bad_request("Namespace name in body does not match URL"));
+    }
     let t = cluster_for(&s, &c, id).await?.caller;
     let ns = json!({"metadata": {"annotations": p.annotations}});
-    let path = format!("/api/v1/namespaces/{}", encode(&p.name));
+    let path = format!("/api/v1/namespaces/{enc}");
     let (st, v) = send(&t, "PATCH", &path, Some(&ns)).await?;
     if !st.is_success() {
         return Err(write_err(st, &v, "update the namespace"));
     }
-    apply_quota(&t, &p, &ns_labels(&p)).await?;
+    apply_quota(&t, &p, &ns_labels(&p), "update the namespace").await?;
     Ok(Json(v))
 }
 
@@ -584,14 +599,19 @@ async fn delete_kind(
             ));
         }
         let path = if ns.is_empty() {
-            format!("{}/{}/{}", k.api, k.plural, encode(&name))
+            format!(
+                "{}/{}/{}",
+                k.api,
+                k.plural,
+                super::kubernetes::encode_seg(&name)?
+            )
         } else {
             format!(
                 "{}/namespaces/{}/{}/{}",
                 k.api,
-                encode(&ns),
+                super::kubernetes::encode_seg(&ns)?,
                 k.plural,
-                encode(&name)
+                super::kubernetes::encode_seg(&name)?
             )
         };
         let (st, v) = send(&cl.caller, "DELETE", &path, None).await?;
@@ -599,7 +619,7 @@ async fn delete_kind(
         match st.as_u16() {
             200..=299 => {}
             404 if k.skip_missing => {}
-            401 | 403 if !k.skip_missing => {
+            401 | 403 => {
                 return Err(err(
                     StatusCode::FORBIDDEN,
                     "unauthorized access to the Kubernetes API",
@@ -871,12 +891,13 @@ async fn role_bindings(
             .iter()
             .map(|b| {
                 // A system binding is also one bound to a system Role of its namespace.
-                let role_system = roles.iter().any(|r| {
-                    ns_of(r) == ns_of(b)
-                        && r["metadata"]["name"] == b["roleRef"]["name"]
-                        && system_role(r, &sys)
-                });
-                binding_info(b, rbac_defaults(b) || role_system)
+                let role_system = b["roleRef"]["kind"] == "Role"
+                    && roles.iter().any(|r| {
+                        ns_of(r) == ns_of(b)
+                            && r["metadata"]["name"] == b["roleRef"]["name"]
+                            && system_role(r, &sys)
+                    });
+                binding_info(b, rbac_defaults(b) || sys.contains(ns_of(b)) || role_system)
             })
             .collect(),
     ))
@@ -993,10 +1014,13 @@ fn job_info(j: &Value, pods: &[Value], sys: &HashSet<String>, now: i64) -> Value
         _ => ("N/A".into(), "N/A".into(), "N/A".into()),
     };
     let count = |k: &str| st[k].as_i64().unwrap_or(0);
-    let (status, reason) = if count("failed") > 0 {
-        let mut conds: Vec<&Value> = st["conditions"].as_array().into_iter().flatten().collect();
-        conds.sort_by_key(|c| std::cmp::Reverse(unix(&c["lastTransitionTime"])));
-        let r = conds.first().map_or("No conditions".to_string(), |c| {
+    let conds = st["conditions"].as_array();
+    let has_cond =
+        |t: &str| conds.is_some_and(|a| a.iter().any(|c| c["type"] == t && c["status"] == "True"));
+    let (status, reason) = if has_cond("Failed") {
+        let mut sorted: Vec<&Value> = conds.into_iter().flatten().collect();
+        sorted.sort_by_key(|c| std::cmp::Reverse(unix(&c["lastTransitionTime"])));
+        let r = sorted.first().map_or("No conditions".to_string(), |c| {
             format!(
                 "{}: {}",
                 c["type"].as_str().unwrap_or(""),
@@ -1004,12 +1028,16 @@ fn job_info(j: &Value, pods: &[Value], sys: &HashSet<String>, now: i64) -> Value
             )
         });
         ("Failed", r)
+    } else if has_cond("Complete") {
+        ("Succeeded", "N/A".into())
+    } else if count("active") > 0 {
+        ("Running", "N/A".into())
     } else if count("succeeded") > 0 {
         ("Succeeded", "N/A".into())
-    } else if count("active") == 0 {
-        ("Completed", "N/A".into())
+    } else if count("failed") > 0 {
+        ("Failed", "Job failed".into())
     } else {
-        ("Running", "N/A".into())
+        ("Completed", "N/A".into())
     };
     let name = j["metadata"]["name"].as_str().unwrap_or("");
     let pod = pods
@@ -1084,11 +1112,14 @@ async fn cron_jobs(
     Extension(c): Extension<Claims>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Vec<Value>>> {
-    let sys = system_namespaces(&s, &c, id).await?;
-    let pods = list(&s, &c, id, "/api/v1/pods").await?;
-    let jobs = list(&s, &c, id, "/apis/batch/v1/jobs").await?;
+    let (sys, pods, mut jobs, items) = tokio::try_join!(
+        system_namespaces(&s, &c, id),
+        list(&s, &c, id, "/api/v1/pods"),
+        list(&s, &c, id, "/apis/batch/v1/jobs"),
+        list(&s, &c, id, "/apis/batch/v1/cronjobs"),
+    )?;
+    jobs.sort_by_key(|j| std::cmp::Reverse(unix(&j["metadata"]["creationTimestamp"])));
     let now = super::now_secs() as i64;
-    let items = list(&s, &c, id, "/apis/batch/v1/cronjobs").await?;
     Ok(Json(items.iter().map(|cj| {
         let name = cj["metadata"]["name"].as_str();
         let sp = &cj["spec"];
@@ -1127,11 +1158,11 @@ const KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(3600);
 /// service account (`rdockr-sa-clusteradmin` for administrators) and attaches to it.
 pub async fn kubectl_shell(
     State(s): State<AppState>,
-    mut headers: axum::http::HeaderMap,
+    headers: axum::http::HeaderMap,
     Query(q): Query<ShellQuery>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> ApiResult<Response> {
-    let c = super::kubernetes::ws_claims(&s, &mut headers, q.token.as_deref())?;
+    let c = super::auth::ws_claims(&s, &headers, q.token.as_deref())?;
     let cl = cluster_for(&s, &c, q.endpoint_id).await?;
     let ws = ws.map_err(|e| bad_request(&e.body_text()))?;
     let sa = if c.is_admin() {
@@ -1173,7 +1204,7 @@ pub async fn kubectl_shell(
         ));
     }
     let image = {
-        let set = super::settings::load(&s.db.lock().unwrap())?;
+        let set = super::settings::load(&s.db.lock().unwrap_or_else(|e| e.into_inner()))?;
         set["KubectlShellImage"]
             .as_str()
             .filter(|i| !i.is_empty())
@@ -1203,23 +1234,60 @@ pub async fn kubectl_shell(
         )));
     }
     let name = v["metadata"]["name"].as_str().unwrap_or("").to_string();
-    let pod_path = format!("/api/v1/namespaces/{pns}/pods/{name}");
-    // Wait up to 20s for Running.
+    if !super::kubernetes::valid_segment(&name) {
+        return Err(shell_err("cluster returned an invalid shell pod name"));
+    }
+    let pod_path = format!("/api/v1/namespaces/{pns}/pods/{}", encode(&name));
+    // Deletes the shell pod if the client disconnects or polling fails before upgrade handoff.
+    struct PodGuard {
+        t: kube::Target,
+        path: String,
+        armed: bool,
+    }
+    impl Drop for PodGuard {
+        fn drop(&mut self) {
+            if self.armed
+                && let Ok(rt) = tokio::runtime::Handle::try_current()
+            {
+                let (t, path) = (self.t.clone(), self.path.clone());
+                rt.spawn(async move {
+                    let _ = kube::send(&t, "DELETE", &path, None, "rdockr").await;
+                });
+            }
+        }
+    }
+    let mut guard = PodGuard {
+        t: cl.admin.clone(),
+        path: pod_path.clone(),
+        armed: true,
+    };
+    // Wait up to 20s for Running (fail fast on Failed).
     let mut running = false;
     for _ in 0..20 {
         let (_, p) = send(&cl.admin, "GET", &pod_path, None).await?;
-        if p["status"]["phase"] == "Running" {
+        let phase = p["status"]["phase"].as_str().unwrap_or("");
+        if phase == "Running" {
             running = true;
+            break;
+        }
+        if phase == "Failed" {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
     if !running {
-        let _ = send(&cl.admin, "DELETE", &pod_path, None).await;
         return Err(shell_err(
             "aborting pod creation; error waiting for shell pod ready status",
         ));
     }
+    guard.armed = false;
+    super::activity::record(
+        &s,
+        &c.username,
+        "kubectl shell",
+        "/api/websocket/kubernetes-shell",
+        101,
+    );
     let container = "kubectl-shell-container";
     let path = match &cl.admin {
         kube::Target::Local { .. } => {
@@ -1265,11 +1333,21 @@ fn shell_pod(sa: &str, image: &str) -> Value {
         },
         "spec": {
             "terminationGracePeriodSeconds": 0,
+            "activeDeadlineSeconds": KEEP_ALIVE.as_secs(),
             "serviceAccountName": sa,
             "containers": [{
                 "name": "kubectl-shell-container", "image": image,
                 "command": ["sleep"], "args": [KEEP_ALIVE.as_secs().to_string()],
                 "imagePullPolicy": "IfNotPresent",
+                "resources": {
+                    "requests": {"cpu": "100m", "memory": "64Mi"},
+                    "limits": {"cpu": "500m", "memory": "256Mi"},
+                },
+                "securityContext": {
+                    "runAsNonRoot": true,
+                    "allowPrivilegeEscalation": false,
+                    "capabilities": {"drop": ["ALL"]},
+                },
             }],
             "restartPolicy": "Never",
         },

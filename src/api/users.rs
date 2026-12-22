@@ -120,7 +120,7 @@ fn check_role(role: i64) -> ApiResult<()> {
     }
 }
 
-fn check_username(name: &str) -> ApiResult<()> {
+pub fn check_username(name: &str) -> ApiResult<()> {
     if name.is_empty() || name.contains(char::is_whitespace) {
         return Err(bad_request("Invalid username"));
     }
@@ -227,8 +227,16 @@ async fn update(
             "To change the password as an admin, you only need 'newPassword' in your request",
         ));
     }
-    let conn = s.db.lock().unwrap();
+    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
     let mut u = db::get(&conn, BUCKET, id)?.ok_or_else(user_not_found)?;
+    if !(c.is_admin() && c.id != id) && new_hash.is_some() && u["TokenGen"] != stored["TokenGen"] {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "Password was changed concurrently",
+            "Please retry with your current password",
+        ));
+    }
+    let old_role = u["Role"].as_i64().unwrap_or(2);
     if let Some(role) = p.role.filter(|r| *r != 0) {
         check_role(role)?;
         if !c.is_admin() && role != u["Role"] {
@@ -262,12 +270,21 @@ async fn update(
         u["TokenGen"] = (u["TokenGen"].as_u64().unwrap_or(0) + 1).into();
     }
     if let Some(color) = p.theme.as_ref().and_then(|t| t.get("color")) {
+        if !color.is_null() && color.as_str().is_none_or(|c| c.len() > 32) {
+            return Err(bad_request("Invalid theme color"));
+        }
         u["ThemeSettings"]["color"] = color.clone();
     }
     if let Some(cache) = p.use_cache {
         u["UseCache"] = cache.into();
     }
     db::put(&conn, BUCKET, id, &u)?;
+    let demoted = old_role == 1 && u["Role"].as_i64() != Some(1);
+    drop(conn);
+    if demoted {
+        super::kube_access::close_shells_for_user(id);
+        super::kube_access::reconcile(&s, None, None);
+    }
     Ok(Json(public(u)))
 }
 
@@ -284,13 +301,15 @@ async fn remove(
             "Access denied to resource",
         ));
     }
-    let conn = s.db.lock().unwrap();
+    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
     let u = db::get(&conn, BUCKET, id)?.ok_or_else(user_not_found)?;
     if u["Role"] == 1 && admin_count(&conn)? <= 1 {
         return Err(last_admin());
     }
-    db::delete(&conn, BUCKET, id)?;
-    access::purge_principal(&conn, access::Principal::User(id))?;
+    db::tx(&conn, |conn| {
+        db::delete(conn, BUCKET, id)?;
+        access::purge_principal(conn, access::Principal::User(id))
+    })?;
     drop(conn);
     super::kube_access::reconcile(&s, Some(id), None);
     Ok(StatusCode::NO_CONTENT)
@@ -314,15 +333,26 @@ async fn passwd(
     if c.id != id {
         return Err(update_denied());
     }
-    let u = db::get(&s.db.lock().unwrap(), BUCKET, id)?.ok_or_else(user_not_found)?;
-    if !auth::verify_password(&p.password, u["Password"].as_str().unwrap_or("")).await {
+    let stored = db::get(&s.db.lock().unwrap_or_else(|e| e.into_inner()), BUCKET, id)?
+        .ok_or_else(user_not_found)?;
+    if !auth::verify_password(&p.password, stored["Password"].as_str().unwrap_or("")).await {
         return Err(wrong_password("Current password doesn't match"));
     }
-    auth::check_password_rules(&s.db.lock().unwrap(), &p.new_password)
-        .map_err(|_| weak_password("Password does not meet the minimum strength requirements"))?;
+    auth::check_password_rules(
+        &s.db.lock().unwrap_or_else(|e| e.into_inner()),
+        &p.new_password,
+    )
+    .map_err(|_| weak_password("Password does not meet the minimum strength requirements"))?;
     let hash = auth::hash_password(&p.new_password).await?;
-    let conn = s.db.lock().unwrap();
+    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
     let mut u = db::get(&conn, BUCKET, id)?.ok_or_else(user_not_found)?;
+    if u["TokenGen"] != stored["TokenGen"] {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "Password was changed concurrently",
+            "Please retry with your current password",
+        ));
+    }
     u["Password"] = hash.into();
     u["TokenGen"] = (u["TokenGen"].as_u64().unwrap_or(0) + 1).into();
     db::put(&conn, BUCKET, id, &u)?;

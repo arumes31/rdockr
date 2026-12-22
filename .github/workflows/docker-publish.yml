@@ -6,9 +6,6 @@ on:
   pull_request:
 permissions:
   contents: read
-  packages: write
-  id-token: write
-  attestations: write
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
@@ -39,6 +36,9 @@ jobs:
   # main and tags: each platform builds natively on its own runner (no QEMU), pushed by digest.
   build:
     if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      packages: write
     strategy:
       matrix:
         include:
@@ -89,10 +89,15 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Joins the per-platform images into one tagged multi-arch image, then attests and scans it.
+  # Joins the per-platform images into one tagged multi-arch manifest, scans it, then promotes tags.
   merge:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -114,25 +119,17 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=edge,branch=main
             type=sha,prefix=sha-
-      - name: Create and push the multi-arch manifest
+      - name: Create and push the commit sha manifest
         id: manifest
         working-directory: /tmp/digests
         env:
           IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
         run: |
-          mapfile -t tags < <(jq -r '.tags[] | "-t", .' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          tag=$(jq -r '.tags[] | select(test(":sha-"))' <<< "$DOCKER_METADATA_OUTPUT_JSON")
           refs=()
           for d in *; do refs+=("$IMAGE@sha256:$d"); done
-          docker buildx imagetools create "${tags[@]}" "${refs[@]}"
-          # The commit's own sha- tag: edge and version tags can be moved by another run meanwhile.
-          tag=$(jq -r '.tags[] | select(test(":sha-"))' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          docker buildx imagetools create -t "$tag" "${refs[@]}"
           echo "digest=$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest}}' | jq -r .digest)" >> "$GITHUB_OUTPUT"
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
-        with:
-          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          subject-digest: ${{ steps.manifest.outputs.digest }}
-          push-to-registry: true
       - name: Trivy (fail on CRITICAL)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
@@ -140,3 +137,18 @@ jobs:
           severity: CRITICAL
           ignore-unfixed: true
           exit-code: "1"
+      - name: Promote release and edge tags
+        working-directory: /tmp/digests
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+        run: |
+          mapfile -t tags < <(jq -r '.tags[] | select(test(":sha-") | not) | "-t", .' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          if [ "${#tags[@]}" -gt 0 ]; then
+            docker buildx imagetools create "${tags[@]}" "$IMAGE@${{ steps.manifest.outputs.digest }}"
+          fi
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true

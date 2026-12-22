@@ -120,10 +120,20 @@ pub fn now_secs() -> u64 {
         .as_secs()
 }
 
+/// Reads a named cookie from a request's `Cookie` headers.
+pub fn cookie_value<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|kv| kv.trim().strip_prefix(name)?.strip_prefix('='))
+}
+
 /// The data directory (`RDOCKR_DATA`) holding the database and stored files.
 pub fn data_dir() -> std::path::PathBuf {
     if cfg!(test) {
-        return std::env::temp_dir().join("rdockr-test-data");
+        return std::env::temp_dir().join(format!("rdockr-test-data-{}", std::process::id()));
     }
     std::env::var("RDOCKR_DATA")
         .unwrap_or_else(|_| "./data".into())

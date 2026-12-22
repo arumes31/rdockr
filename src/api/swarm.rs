@@ -1,8 +1,6 @@
 //! What rdockr adds on top of the proxied Swarm API: swarm stacks (Type 1, deployed with
 //! `docker stack deploy`) and environment snapshots with Swarm detection.
-use super::{
-    ApiResult, Claims, bad_request, docker::socket_of, endpoints, err, now_secs, require_admin,
-};
+use super::{ApiResult, Claims, bad_request, endpoints, err, now_secs, require_admin};
 use crate::{AppState, db};
 use axum::{
     Extension, Json, Router,
@@ -30,27 +28,32 @@ struct EndpointQuery {
     endpoint_id: Option<i64>,
 }
 
-/// Normalisation: lower case, only `[a-z0-9_-]` kept. Must then start with a letter
-/// or digit, as `docker stack deploy` requires.
+/// Normalisation: shared with compose stacks.
 pub fn normalize_name(name: &str) -> Option<String> {
-    let n: String = name
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
-    n.starts_with(|c: char| c.is_ascii_alphanumeric())
-        .then_some(n)
+    super::stacks::normalize_name(name).ok()
 }
 
-/// Env var names go to the docker CLI as process env, so reject anything odd.
-/// Names are also checked against those that would steer the docker CLI process itself,
-/// since `docker stack deploy` has no --env-file and gets them as process env.
+/// Env var names go to the docker CLI as process env, so reject anything that would steer the
+/// docker CLI process itself (proxies, config dirs, plugins, dynamic loader, TLS overrides).
 fn valid_env_name(n: &str) -> bool {
+    let up = n.to_ascii_uppercase();
     env_name_chars(n)
-        && n != "PATH"
-        && !["DOCKER_", "COMPOSE_", "LD_"]
+        && !matches!(
+            up.as_str(),
+            "PATH"
+                | "HOME"
+                | "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "ALL_PROXY"
+                | "NO_PROXY"
+                | "TMPDIR"
+                | "GODEBUG"
+                | "ENV"
+                | "BASH_ENV"
+        )
+        && !["DOCKER_", "COMPOSE_", "LD_", "DYLD_", "XDG_", "SSL_CERT_"]
             .iter()
-            .any(|p| n.starts_with(p))
+            .any(|p| up.starts_with(p))
 }
 
 /// `[A-Za-z_][A-Za-z0-9_]*`.
@@ -144,7 +147,14 @@ async fn create(s: AppState, c: Claims, q: EndpointQuery, p: Payload) -> ApiResu
         return Err(bad_request("Invalid stack file content"));
     }
     let env = env_pairs(&p.env)?;
-    let socket = socket_of(&endpoints::load(&s, eid)?)?;
+    let endpoint = endpoints::load(&s, eid)?;
+    if endpoint["Type"] != 1 {
+        return Err(err(
+            StatusCode::NOT_IMPLEMENTED,
+            "Unsupported environment",
+            "Swarm stacks require a unix:// or tcp:// Docker API environment",
+        ));
+    }
     let mut stack = json!({
         "Name": name, "Type": 1, "EndpointId": eid, "SwarmId": p.swarm_id,
         "EntryPoint": "docker-compose.yml", "Env": p.env, "ResourceControl": null, "Status": 1,
@@ -154,7 +164,7 @@ async fn create(s: AppState, c: Claims, q: EndpointQuery, p: Payload) -> ApiResu
         "Namespace": "",
     });
     let id = {
-        let conn = s.db.lock().unwrap();
+        let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
         if db::list(&conn, STACKS)?
             .iter()
             .any(|x| x["Name"] == name.as_str() && x["EndpointId"] == eid)
@@ -167,60 +177,59 @@ async fn create(s: AppState, c: Claims, q: EndpointQuery, p: Payload) -> ApiResu
         }
         db::insert(&conn, STACKS, &mut stack)?
     };
-    let data = std::env::var("RDOCKR_DATA").unwrap_or_else(|_| "./data".into());
-    let dir = format!("{data}/compose/{id}");
-    stack["ProjectPath"] = dir.clone().into();
-    let file = format!("{dir}/docker-compose.yml");
-    let deployed = async {
-        tokio::fs::create_dir_all(&dir)
-            .await
-            .map_err(|e| e.to_string())?;
-        tokio::fs::write(&file, &p.content)
-            .await
-            .map_err(|e| e.to_string())?;
-        stack_deploy(&socket, &file, &name, &env, false).await
-    }
-    .await;
-    let conn = s.db.lock().unwrap();
-    if let Err(e) = deployed {
-        db::delete(&conn, STACKS, id)?;
-        let _ = std::fs::remove_dir_all(&dir);
-        return Err(err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to deploy a stack",
-            &e,
-        ));
-    }
-    db::put(&conn, STACKS, id, &stack)?;
-    Ok(Json(stack))
+    tokio::spawn(async move {
+        let lock = super::gitops::stack_lock(id);
+        let _guard = lock.lock().await;
+        let dir = super::data_dir().join("compose").join(id.to_string());
+        stack["ProjectPath"] = dir.to_string_lossy().into();
+        let file = dir.join("docker-compose.yml");
+        let deployed = async {
+            tokio::fs::create_dir_all(&dir)
+                .await
+                .map_err(|e| e.to_string())?;
+            tokio::fs::write(&file, &p.content)
+                .await
+                .map_err(|e| e.to_string())?;
+            stack_deploy(&endpoint, &file.to_string_lossy(), &name, &env, false).await
+        }
+        .await;
+        let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = deployed {
+            db::delete(&conn, STACKS, id)?;
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to deploy a stack",
+                &e,
+            ));
+        }
+        db::put(&conn, STACKS, id, &stack)?;
+        Ok(Json(stack))
+    })
+    .await
+    .map_err(super::internal)?
 }
 
-/// `docker stack deploy`, args only (no shell); the stack env is passed as process env so the
-/// CLI can interpolate it into the compose file.
+/// `docker stack deploy`, args only (no shell); works on both unix:// and remote tcp:// managers.
 pub(super) async fn stack_deploy(
-    socket: &str,
+    endpoint: &Value,
     file: &str,
     name: &str,
     env: &[(String, String)],
     prune: bool,
 ) -> Result<(), String> {
     let limit = super::gitops::DEPLOY_TIMEOUT;
-    let run = tokio::process::Command::new("docker")
-        .args(["--host", &format!("unix://{socket}"), "stack", "deploy"])
+    let mut cmd = tokio::process::Command::new("docker");
+    super::gitops::target(&mut cmd, endpoint).map_err(|e| e.details)?;
+    cmd.args(["stack", "deploy"])
         .args(prune.then_some("--prune"))
         .args(["--with-registry-auth", "--compose-file", file, name])
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .kill_on_drop(true)
-        .output();
-    let out = tokio::time::timeout(limit, run)
+        .kill_on_drop(true);
+    super::gitops::run(cmd, "Failed to deploy a stack", limit)
         .await
-        .map_err(|_| format!("docker stack deploy timed out after {}s", limit.as_secs()))?
-        .map_err(|e| format!("unable to run the docker CLI: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-    }
+        .map(drop)
+        .map_err(|e| e.details)
 }
 
 async fn docker_get(e: &Value, path: &str) -> Option<Value> {
@@ -338,13 +347,23 @@ pub async fn snapshot_endpoint(s: &AppState, id: i64) -> ApiResult<()> {
 }
 
 pub async fn snapshot_every_endpoint(s: &AppState) -> ApiResult<()> {
-    let ids: Vec<i64> = db::list(&s.db.lock().unwrap(), endpoints::BUCKET)?
-        .iter()
-        .filter_map(|e| e["Id"].as_i64())
-        .collect();
-    for id in ids {
-        snapshot_endpoint(s, id).await?;
-    }
+    use futures_util::StreamExt;
+    let ids: Vec<i64> = db::list(
+        &s.db.lock().unwrap_or_else(|e| e.into_inner()),
+        endpoints::BUCKET,
+    )?
+    .iter()
+    .filter_map(|e| e["Id"].as_i64())
+    .collect();
+    futures_util::stream::iter(ids)
+        .for_each_concurrent(8, |id| async move {
+            if let Err(e) = snapshot_endpoint(s, id).await
+                && e.status != StatusCode::NOT_FOUND
+            {
+                eprintln!("snapshot failed for endpoint {id}: {}", e.details);
+            }
+        })
+        .await;
     Ok(())
 }
 
@@ -382,6 +401,11 @@ mod tests {
         assert!(valid_env_name("A_1") && !valid_env_name("1A") && !valid_env_name("A=B"));
         for n in [
             "PATH",
+            "HOME",
+            "HTTP_PROXY",
+            "http_proxy",
+            "XDG_CONFIG_HOME",
+            "SSL_CERT_FILE",
             "LD_PRELOAD",
             "DOCKER_HOST",
             "DOCKER_CONFIG",

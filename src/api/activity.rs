@@ -6,9 +6,9 @@ use crate::{AppState, db};
 use axum::{
     Extension, Json, Router,
     extract::{Request, State},
-    http::{Method, StatusCode},
+    http::Method,
     middleware::Next,
-    response::{IntoResponse, Response},
+    response::Response,
     routing::get,
 };
 use serde_json::{Value, json};
@@ -41,16 +41,21 @@ pub fn record(s: &AppState, username: &str, action: &str, path: &str, status: u1
     let (username, path) = (cap(username), cap_path(path));
     let mut e = json!({ "Timestamp": now_secs(), "Username": username, "Action": action,
         "Path": path, "Status": status });
-    let conn = s.db.lock().unwrap();
+    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
     // Losing an audit line must not fail the request it describes.
-    if let Ok(id) = db::insert(&conn, BUCKET, &mut e) {
-        let _ = db::delete(&conn, BUCKET, id - KEEP);
+    if let Ok(id) = db::insert(&conn, BUCKET, &mut e)
+        && id > KEEP
+    {
+        let _ = conn.execute(
+            "DELETE FROM objects WHERE bucket=?1 AND id<=?2",
+            rusqlite::params![BUCKET, id - KEEP],
+        );
     }
 }
 
 /// Middleware inside `require_auth`: logs non-GET calls once they have an answer.
-/// Writes run in their own task: a deploy can take minutes, and a client or proxy that gives up
-/// must not cancel it half-way (killing compose) or lose its audit line.
+/// Long-running stack deploys detach themselves inside their handlers so client disconnects
+/// do not leak arbitrary writes (such as image pulls).
 pub async fn track(State(s): State<AppState>, req: Request, next: Next) -> Response {
     let m = req.method().clone();
     if [Method::GET, Method::HEAD, Method::OPTIONS].contains(&m) {
@@ -58,14 +63,10 @@ pub async fn track(State(s): State<AppState>, req: Request, next: Next) -> Respo
     }
     let user = req.extensions().get::<Claims>().map(|c| c.username.clone());
     let path = req.uri().path().to_string();
-    tokio::spawn(async move {
-        let res = next.run(req).await;
-        let status = res.status().as_u16();
-        record(&s, &user.unwrap_or_default(), m.as_str(), &path, status);
-        res
-    })
-    .await
-    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    let res = next.run(req).await;
+    let status = res.status().as_u16();
+    record(&s, &user.unwrap_or_default(), m.as_str(), &path, status);
+    res
 }
 
 async fn list(
@@ -73,8 +74,8 @@ async fn list(
     Extension(c): Extension<Claims>,
 ) -> ApiResult<Json<Value>> {
     require_admin(&c)?;
-    let mut v = db::list(&s.db.lock().unwrap(), BUCKET)?;
-    v.sort_by_key(|e| -e["Id"].as_i64().unwrap_or_default());
+    let mut v = db::list(&s.db.lock().unwrap_or_else(|e| e.into_inner()), BUCKET)?;
+    v.sort_by_key(|e| std::cmp::Reverse(e["Id"].as_i64().unwrap_or_default()));
     Ok(Json(v.into()))
 }
 
