@@ -2,8 +2,8 @@
 //! Files live in `$RDOCKR_DATA/compose/<id>/docker-compose.yml`. User input never passes
 //! through a shell: compose runs as a direct process with argument vectors.
 use super::{
-    ApiResult, Claims, access, bad_request, docker::socket_of, endpoints, err, internal, not_found,
-    now_secs, require_admin,
+    ApiResult, Claims, access, bad_request, endpoints, err, internal, not_found, now_secs,
+    require_admin,
 };
 use crate::{AppState, db};
 use axum::{
@@ -49,10 +49,10 @@ pub fn normalize_name(name: &str) -> ApiResult<String> {
 }
 
 /// Refuses `file` unless its real parent stays inside `base` and `file` is not a symlink, so
-/// a symlink in the stack directory cannot redirect the write elsewhere.
-fn check_inside(base: &std::path::Path, file: &std::path::Path) -> ApiResult<()> {
+/// a symlink in the stack directory cannot redirect the read or write elsewhere.
+pub(super) fn check_inside(base: &std::path::Path, file: &std::path::Path) -> ApiResult<()> {
     let bad = || bad_request("Invalid compose file path");
-    let base = base.canonicalize().map_err(internal)?;
+    let base = base.canonicalize().map_err(|_| bad())?;
     let parent = file
         .parent()
         .ok_or_else(bad)?
@@ -66,10 +66,7 @@ fn check_inside(base: &std::path::Path, file: &std::path::Path) -> ApiResult<()>
 }
 
 fn dir(id: i64) -> std::path::PathBuf {
-    let data = std::env::var("RDOCKR_DATA").unwrap_or_else(|_| "./data".into());
-    std::path::Path::new(&data)
-        .join("compose")
-        .join(id.to_string())
+    super::data_dir().join("compose").join(id.to_string())
 }
 
 fn load(s: &AppState, id: i64) -> ApiResult<Value> {
@@ -132,15 +129,32 @@ fn compose_files(st: &Value) -> impl Iterator<Item = &str> {
     )
 }
 
+fn strip_webhook(st: &mut Value, is_admin: bool) {
+    if !is_admin && let Some(au) = st.get_mut("AutoUpdate").and_then(Value::as_object_mut) {
+        au.remove("Webhook");
+    }
+}
+
 /// Runs `docker compose <args>` for this stack against its environment's engine.
 async fn compose(s: &AppState, st: &Value, args: &[&str]) -> ApiResult<()> {
     let endpoint = endpoints::load(s, st["EndpointId"].as_i64().unwrap_or(0))?;
     let d = dir(st["Id"].as_i64().unwrap_or_default());
     let name = st["Name"].as_str().unwrap_or_default();
-    // Stack variables go through an env file so they can't override PATH, LD_PRELOAD etc.
+    let files: Vec<std::path::PathBuf> = compose_files(st)
+        .map(|f| {
+            if !super::gitops::safe_relative(f) {
+                return Err(bad_request("Invalid compose file path"));
+            }
+            let p = d.join(f);
+            check_inside(&d, &p)?;
+            Ok(p)
+        })
+        .collect::<ApiResult<_>>()?;
+    // Stack variables go through a private env file outside the project dir so they can't
+    // override PATH/LD_PRELOAD or leak into containers that bind-mount `.`.
     let mut cmd = tokio::process::Command::new("docker");
-    let env_file = super::gitops::stack_env(&mut cmd, &d, &st["Env"])?;
-    super::gitops::target(&mut cmd, &endpoint);
+    let env_file = super::gitops::stack_env(&mut cmd, &st["Env"])?;
+    super::gitops::target(&mut cmd, &endpoint)?;
     cmd.arg("compose")
         .arg("-p")
         .arg(name)
@@ -148,7 +162,11 @@ async fn compose(s: &AppState, st: &Value, args: &[&str]) -> ApiResult<()> {
         .arg(&d)
         .arg("--env-file")
         .arg(&env_file.0)
-        .args(compose_files(st).flat_map(|f| ["-f".into(), d.join(f)]))
+        .args(
+            files
+                .iter()
+                .flat_map(|f| [std::ffi::OsStr::new("-f"), f.as_os_str()]),
+        )
         .args(args);
     super::gitops::run(
         cmd,
@@ -210,6 +228,7 @@ async fn list(
                 continue;
             };
             if !(rc.is_some()
+                && e["SecuritySettings"]["allowStackManagementForRegularUsers"] == true
                 && access::can_use_endpoint(&conn, &c, &e)?
                 && access::rc_allows(rc.as_ref(), &c, &teams))
             {
@@ -219,6 +238,7 @@ async fn list(
         if let Some(rc) = rc {
             st["ResourceControl"] = rc;
         }
+        strip_webhook(&mut st, c.is_admin());
         out.push(st);
     }
     Ok(Json(out))
@@ -229,7 +249,9 @@ async fn get_one(
     Extension(c): Extension<Claims>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    load_for(&s, &c, id).map(Json)
+    let mut st = load_for(&s, &c, id)?;
+    strip_webhook(&mut st, c.is_admin());
+    Ok(Json(st))
 }
 
 async fn file(
@@ -239,7 +261,13 @@ async fn file(
 ) -> ApiResult<Json<Value>> {
     let st = load_for(&s, &c, id)?;
     let entry = st["EntryPoint"].as_str().unwrap_or(ENTRY);
-    let content = std::fs::read_to_string(dir(id).join(entry)).map_err(internal)?;
+    if !super::gitops::safe_relative(entry) {
+        return Err(bad_request("Invalid compose file path"));
+    }
+    let base = dir(id);
+    let path = base.join(entry);
+    check_inside(&base, &path)?;
+    let content = tokio::fs::read_to_string(&path).await.map_err(internal)?;
     Ok(Json(json!({ "StackFileContent": content })))
 }
 
@@ -279,7 +307,7 @@ async fn create_file(
         let value = f.text().await.map_err(|e| bad_request(&e.to_string()))?;
         match field.as_str() {
             "Name" => name = value,
-            "Env" => env = serde_json::from_str(&value).unwrap_or(Value::Null),
+            "Env" => env = serde_json::from_str(&value).map_err(|_| bad_request("Invalid Env"))?,
             "file" => content = value,
             _ => {}
         }
@@ -314,52 +342,61 @@ async fn create(
         "GitConfig": null, "FromAppTemplate": false, "Namespace": "", "DeploymentStatus": [],
     });
     let id = {
-        let conn = s.db.lock().unwrap();
-        if db::list(&conn, BUCKET)?.iter().any(|x| x["Name"] == name) {
+        let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        if db::list(&conn, BUCKET)?
+            .iter()
+            .any(|x| x["Name"] == name && x["EndpointId"] == endpoint_id)
+        {
             let m = format!("A stack with the normalized name '{name}' already exists");
             return Err(err(StatusCode::CONFLICT, &m, &m));
         }
         db::insert(&conn, BUCKET, &mut st)?
     };
-    let d = dir(id);
-    st["ProjectPath"] = d.to_string_lossy().into();
-    let deployed = async {
-        std::fs::create_dir_all(&d).map_err(internal)?;
-        std::fs::write(d.join(ENTRY), &content).map_err(internal)?;
-        compose(&s, &st, &["up", "-d"]).await
-    }
-    .await;
-    if let Err(e) = deployed {
-        // A stack that failed its first deploy is not kept, nor are the containers it made.
-        let removed = !d.join(ENTRY).exists()
-            || compose(&s, &st, &["down", "--remove-orphans"])
-                .await
-                .is_ok();
-        if !removed {
-            // Keep it, inactive, so its containers can still be removed through the stack.
-            st["Status"] = INACTIVE.into();
-            save(&s, &st)?;
+    tokio::spawn(async move {
+        let lock = super::gitops::stack_lock(id);
+        let _guard = lock.lock().await;
+        let d = dir(id);
+        st["ProjectPath"] = d.to_string_lossy().into();
+        let deployed = async {
+            std::fs::create_dir_all(&d).map_err(internal)?;
+            std::fs::write(d.join(ENTRY), &content).map_err(internal)?;
+            compose(&s, &st, &["up", "-d"]).await
+        }
+        .await;
+        if let Err(e) = deployed {
+            // A stack that failed its first deploy is not kept, nor are the containers it made.
+            let removed = !d.join(ENTRY).exists()
+                || compose(&s, &st, &["down", "--remove-orphans"])
+                    .await
+                    .is_ok();
+            if !removed {
+                // Keep it, inactive, so its containers can still be removed through the stack.
+                st["Status"] = INACTIVE.into();
+                save(&s, &st)?;
+                return Err(e);
+            }
+            let _ = std::fs::remove_dir_all(&d);
+            db::delete(&s.db.lock().unwrap_or_else(|e| e.into_inner()), BUCKET, id)?;
             return Err(e);
         }
-        let _ = std::fs::remove_dir_all(&d);
-        db::delete(&s.db.lock().unwrap(), BUCKET, id)?;
-        return Err(e);
-    }
-    // Answers while deploying (status 3) and records "active" right after.
-    set_status(&mut st, DEPLOYING);
-    let mut out = st.clone();
-    set_status(&mut st, ACTIVE);
-    save(&s, &st)?;
-    let st = &mut out;
-    // A stack created by an admin is administrators-only.
-    let conn = s.db.lock().unwrap();
-    let rc_id = access::stack_rc_id(&st["EndpointId"], &name);
-    access::delete_rcs_for(&conn, &rc_id, access::rc_type::STACK)?;
-    let mut rc = access::new_rc(&rc_id, access::rc_type::STACK, &[], &[]);
-    rc["AdministratorsOnly"] = true.into();
-    db::insert(&conn, access::RESOURCE_CONTROLS, &mut rc)?;
-    st["ResourceControl"] = rc;
-    Ok(Json(out))
+        // Answers while deploying (status 3) and records "active" right after.
+        set_status(&mut st, DEPLOYING);
+        let mut out = st.clone();
+        set_status(&mut st, ACTIVE);
+        save(&s, &st)?;
+        let st = &mut out;
+        // A stack created by an admin is administrators-only.
+        let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        let rc_id = access::stack_rc_id(&st["EndpointId"], &name);
+        access::delete_rcs_for(&conn, &rc_id, access::rc_type::STACK)?;
+        let mut rc = access::new_rc(&rc_id, access::rc_type::STACK, &[], &[]);
+        rc["AdministratorsOnly"] = true.into();
+        db::insert(&conn, access::RESOURCE_CONTROLS, &mut rc)?;
+        st["ResourceControl"] = rc;
+        Ok(Json(out))
+    })
+    .await
+    .map_err(internal)?
 }
 
 #[derive(Deserialize)]
@@ -379,58 +416,70 @@ async fn update(
     Json(u): Json<Update>,
 ) -> ApiResult<Json<Value>> {
     require_admin(&c)?;
-    let lock = super::gitops::stack_lock(id);
-    let _guard = lock.lock().await;
-    let mut st = load_for(&s, &c, id)?;
-    let swarm = st["Type"] == SWARM;
-    if let Some(env) = &u.env {
-        super::gitops::validate_env(env)?;
-        if swarm {
-            super::swarm::env_pairs(env)?;
+    tokio::spawn(async move {
+        let lock = super::gitops::stack_lock(id);
+        let _guard = lock.lock().await;
+        let mut st = load_for(&s, &c, id)?;
+        let swarm = st["Type"] == SWARM;
+        if let Some(env) = &u.env {
+            super::gitops::validate_env(env)?;
+            if swarm {
+                super::swarm::env_pairs(env)?;
+            }
         }
-    }
-    let entry = st["EntryPoint"].as_str().unwrap_or(ENTRY);
-    if !super::gitops::safe_relative(entry) {
-        return Err(bad_request("Invalid compose file path"));
-    }
-    let file = dir(id).join(entry);
-    if let Some(content) = &u.content {
-        check_inside(&dir(id), &file)?;
-        std::fs::write(&file, content).map_err(internal)?;
-    }
-    if let Some(env) = u.env {
-        st["Env"] = env;
-    }
-    st["Option"] = json!({ "Prune": u.prune, "HelmAtomic": false });
-    st["UpdateDate"] = now_secs().into();
-    st["UpdatedBy"] = c.username.into();
-    let args: &[&str] = if u.prune {
-        &["up", "-d", "--remove-orphans"]
-    } else {
-        &["up", "-d"]
-    };
-    if swarm {
-        let socket = socket_of(&endpoints::load(
-            &s,
-            st["EndpointId"].as_i64().unwrap_or(0),
-        )?)?;
-        let env = super::swarm::env_pairs(&st["Env"])?;
-        let name = st["Name"].as_str().unwrap_or_default();
-        super::swarm::stack_deploy(&socket, &file.to_string_lossy(), name, &env, u.prune)
-            .await
-            .map_err(|e| {
-                err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Failed to deploy a stack",
-                    &e,
-                )
-            })?;
-    } else {
-        compose(&s, &st, args).await?;
-    }
-    set_status(&mut st, ACTIVE);
-    save(&s, &st)?;
-    Ok(Json(st))
+        let entry = st["EntryPoint"].as_str().unwrap_or(ENTRY).to_string();
+        if !super::gitops::safe_relative(&entry) {
+            return Err(bad_request("Invalid compose file path"));
+        }
+        let file = dir(id).join(&entry);
+        let prev_content = if let Some(content) = &u.content {
+            check_inside(&dir(id), &file)?;
+            let old = std::fs::read(&file).ok();
+            std::fs::write(&file, content).map_err(internal)?;
+            Some(old)
+        } else {
+            None
+        };
+        if let Some(env) = u.env {
+            st["Env"] = env;
+        }
+        st["Option"] = json!({ "Prune": u.prune, "HelmAtomic": false });
+        st["UpdateDate"] = now_secs().into();
+        st["UpdatedBy"] = c.username.into();
+        let args: &[&str] = if u.prune {
+            &["up", "-d", "--remove-orphans"]
+        } else {
+            &["up", "-d"]
+        };
+        let res = if swarm {
+            let endpoint = endpoints::load(&s, st["EndpointId"].as_i64().unwrap_or(0))?;
+            let env = super::swarm::env_pairs(&st["Env"])?;
+            let name = st["Name"].as_str().unwrap_or_default();
+            super::swarm::stack_deploy(&endpoint, &file.to_string_lossy(), name, &env, u.prune)
+                .await
+                .map_err(|e| {
+                    err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Failed to deploy a stack",
+                        &e,
+                    )
+                })
+        } else {
+            compose(&s, &st, args).await
+        };
+        if let Err(e) = res {
+            // Restore the previous compose file on deploy failure.
+            if let Some(Some(old)) = prev_content {
+                let _ = std::fs::write(&file, old);
+            }
+            return Err(e);
+        }
+        set_status(&mut st, ACTIVE);
+        save(&s, &st)?;
+        Ok(Json(st))
+    })
+    .await
+    .map_err(internal)?
 }
 
 async fn start(
@@ -486,37 +535,42 @@ async fn remove(
     Extension(c): Extension<Claims>,
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
-    let lock = super::gitops::stack_lock(id);
-    let _guard = lock.lock().await;
-    let st = load_for(&s, &c, id)?;
-    if st["Type"] == SWARM {
-        // Swarm stacks have no start/stop, so they are always removed from the swarm.
-        let socket = socket_of(&endpoints::load(
-            &s,
-            st["EndpointId"].as_i64().unwrap_or(0),
-        )?)?;
-        let mut cmd = tokio::process::Command::new("docker");
-        cmd.arg("-H").arg(format!("unix://{socket}")).args([
-            "stack",
-            "rm",
-            st["Name"].as_str().unwrap_or_default(),
-        ]);
-        super::gitops::run(
-            cmd,
-            "Failed to remove a swarm stack",
-            super::gitops::DEPLOY_TIMEOUT,
-        )
-        .await?;
-    } else if st["Status"] == ACTIVE {
-        compose(&s, &st, &["down", "--remove-orphans"]).await?;
-    }
-    let conn = s.db.lock().unwrap();
-    db::delete(&conn, BUCKET, id)?;
-    db::delete(&conn, super::gitops::CREDENTIALS, id)?;
-    let rc_id = access::stack_rc_id(&st["EndpointId"], st["Name"].as_str().unwrap_or(""));
-    access::delete_rcs_for(&conn, &rc_id, access::rc_type::STACK)?;
-    let _ = std::fs::remove_dir_all(dir(id));
-    Ok(StatusCode::NO_CONTENT)
+    tokio::spawn(async move {
+        let lock = super::gitops::stack_lock(id);
+        let _guard = lock.lock().await;
+        let st = load_for(&s, &c, id)?;
+        let eid = st["EndpointId"].as_i64().unwrap_or(0);
+        // If the endpoint was already deleted, skip engine teardown so the orphaned stack can be removed.
+        let endpoint = match endpoints::load(&s, eid) {
+            Ok(e) => Some(e),
+            Err(e) if e.status == StatusCode::NOT_FOUND => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(ep) = endpoint {
+            if st["Type"] == SWARM {
+                let mut cmd = tokio::process::Command::new("docker");
+                super::gitops::target(&mut cmd, &ep)?;
+                cmd.args(["stack", "rm", st["Name"].as_str().unwrap_or_default()]);
+                super::gitops::run(
+                    cmd,
+                    "Failed to remove a swarm stack",
+                    super::gitops::DEPLOY_TIMEOUT,
+                )
+                .await?;
+            } else if st["Status"] == ACTIVE || dir(id).exists() {
+                compose(&s, &st, &["down", "--remove-orphans"]).await?;
+            }
+        }
+        let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        db::delete(&conn, BUCKET, id)?;
+        db::delete(&conn, super::gitops::CREDENTIALS, id)?;
+        let rc_id = access::stack_rc_id(&st["EndpointId"], st["Name"].as_str().unwrap_or(""));
+        access::delete_rcs_for(&conn, &rc_id, access::rc_type::STACK)?;
+        let _ = std::fs::remove_dir_all(dir(id));
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+    .map_err(internal)?
 }
 
 #[cfg(test)]

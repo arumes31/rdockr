@@ -11,7 +11,7 @@ struct Keys {
     public_hex: String,
 }
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
@@ -24,26 +24,19 @@ fn load_or_create(path: &std::path::Path) -> Keys {
             panic!("cannot read agent signing key {}: {e}", path.display())
         }
         Err(_) => {
-            let mut seed = [0u8; 32];
-            // shortcut: Linux-only entropy source (rdockr ships as a Linux image).
-            std::io::Read::read_exact(
-                &mut std::fs::File::open("/dev/urandom").expect("urandom"),
-                &mut seed,
-            )
-            .expect("urandom");
-            let k = p256::SecretKey::from_slice(&seed).expect("P-256 key");
+            let k = loop {
+                let mut seed = [0u8; 32];
+                getrandom::fill(&mut seed).expect("os random");
+                if let Ok(k) = p256::SecretKey::from_slice(&seed) {
+                    break k;
+                }
+            };
             let pem = k
                 .to_sec1_pem(Default::default())
                 .expect("encode agent signing key");
             let _ = std::fs::create_dir_all(path.parent().unwrap());
-            // Temp file + rename, so a crash never leaves a half-written key behind.
-            let tmp = path.with_extension("key.tmp");
-            if let Err(e) =
-                crate::tunnel::write_private(&tmp, &pem).and_then(|_| std::fs::rename(&tmp, path))
-            {
-                let _ = std::fs::remove_file(&tmp);
-                panic!("write agent signing key: {e}");
-            }
+            crate::tunnel::write_private(path, &pem)
+                .unwrap_or_else(|e| panic!("write agent signing key: {e}"));
             k
         }
     };
@@ -149,7 +142,20 @@ mod tests {
             86
         );
         vk.verify_prehash(&DIGEST, &sig).unwrap();
-        let h = request_headers("GET", "/kubernetes/api", "a=1", b"", "admin");
+        let h = request_headers("GET", "/kubernetes/api", "a=1", b"body", "admin");
         assert_eq!(h[0].1, "admin");
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(&h[1].1)
+            .unwrap();
+        let req_sig = p256::ecdsa::DerSignature::try_from(der.as_slice()).unwrap();
+        let msg = format!(
+            "GET\n/kubernetes/api\na=1\n{}\nadmin\n{}",
+            hex(&Sha256::digest(b"body")),
+            h[2].1
+        );
+        VerifyingKey::from(&keys().key)
+            .verify_prehash(&Sha256::digest(msg.as_bytes()), &req_sig)
+            .unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

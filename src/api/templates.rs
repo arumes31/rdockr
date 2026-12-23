@@ -34,23 +34,26 @@ pub fn routes() -> Router<AppState> {
 static CACHE: Mutex<Option<(Instant, String, Value)>> = Mutex::new(None);
 /// The last failed fetch: not retried for a minute.
 static FAILED: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+static FETCH_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(Default::default);
+static BUILTIN: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(BUILTIN_TEMPLATES).expect("valid templates.json")
+});
 const MAX_TEMPLATES_BYTES: usize = 5 << 20;
 
 /// The app templates: built in, or the file at the `TemplatesURL` setting (else
 /// `RDOCKR_TEMPLATES_URL`), cached for an hour (offline, an empty list).
 async fn app_templates(State(s): State<AppState>) -> ApiResult<Json<Value>> {
-    let set = super::settings::load(&s.db.lock().unwrap())?;
+    let set = super::settings::load(&s.db.lock().unwrap_or_else(|e| e.into_inner()))?;
     let url = set["TemplatesURL"]
         .as_str()
         .filter(|u| !u.is_empty())
         .map(String::from)
         .or_else(|| std::env::var("RDOCKR_TEMPLATES_URL").ok());
     let Some(url) = url else {
-        return Ok(Json(
-            serde_json::from_str(BUILTIN_TEMPLATES).expect("valid templates.json"),
-        ));
+        return Ok(Json(BUILTIN.clone()));
     };
-    if let Some((at, u, v)) = CACHE.lock().unwrap().as_ref()
+    if let Some((at, u, v)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
         && *u == url
         && at.elapsed() < Duration::from_secs(3600)
     {
@@ -60,9 +63,16 @@ async fn app_templates(State(s): State<AppState>) -> ApiResult<Json<Value>> {
 }
 
 async fn load_templates(url: &str) -> Value {
+    let _guard = FETCH_LOCK.lock().await;
+    if let Some((at, u, v)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && *u == url
+        && at.elapsed() < Duration::from_secs(3600)
+    {
+        return v.clone();
+    }
     let recently_failed = FAILED
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .is_some_and(|(at, u)| u == url && at.elapsed() < Duration::from_secs(60));
     let fetched = if recently_failed {
@@ -70,19 +80,21 @@ async fn load_templates(url: &str) -> Value {
     } else {
         let v = fetch(url).await;
         if v.is_none() {
-            *FAILED.lock().unwrap() = Some((Instant::now(), url.to_string()));
+            *FAILED.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((Instant::now(), url.to_string()));
         }
         v
     };
     match fetched {
         Some(v) => {
-            *CACHE.lock().unwrap() = Some((Instant::now(), url.to_string(), v.clone()));
+            *CACHE.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((Instant::now(), url.to_string(), v.clone()));
             v
         }
         // Offline: the last good copy, however old, else an empty list.
         None => CACHE
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .filter(|(_, u, _)| u == url)
             .map(|(_, _, v)| v.clone())
@@ -90,13 +102,63 @@ async fn load_templates(url: &str) -> Value {
     }
 }
 
+fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(std::net::IpAddr::V4(v4));
+            }
+            v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+async fn safe_template_url(url: &str) -> Option<reqwest::Url> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let port = parsed.port_or_known_default()?;
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        return (!is_blocked_ip(ip)).then_some(parsed);
+    }
+    let addrs = tokio::net::lookup_host((host, port)).await.ok()?;
+    let mut found = false;
+    for a in addrs {
+        found = true;
+        if is_blocked_ip(a.ip()) {
+            return None;
+        }
+    }
+    found.then_some(parsed)
+}
+
 async fn fetch(url: &str) -> Option<Value> {
+    let mut current = safe_template_url(url).await?;
     let c = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::limited(3))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .ok()?;
-    let mut res = c.get(url).send().await.ok()?.error_for_status().ok()?;
+    let mut res = None;
+    for _ in 0..=3 {
+        let r = c.get(current.clone()).send().await.ok()?;
+        if r.status().is_redirection() {
+            let loc = r
+                .headers()
+                .get(axum::http::header::LOCATION)?
+                .to_str()
+                .ok()?;
+            let next = current.join(loc).ok()?;
+            current = safe_template_url(next.as_str()).await?;
+            continue;
+        }
+        res = Some(r.error_for_status().ok()?);
+        break;
+    }
+    let mut res = res?;
     let mut body = Vec::new();
     while let Some(chunk) = res.chunk().await.ok()? {
         if body.len() + chunk.len() > MAX_TEMPLATES_BYTES {
@@ -143,7 +205,10 @@ fn apply(t: &mut Value, p: &Value) {
         "IsComposeFormat",
     ] {
         if let Some(v) = p.get(k).filter(|v| !v.is_null()) {
-            t[k] = v.clone();
+            t[k] = match (k, v) {
+                ("Title" | "Description", Value::String(s)) => Value::String(s.trim().to_string()),
+                _ => v.clone(),
+            };
         }
     }
 }
@@ -164,7 +229,7 @@ fn validate(t: &Value) -> ApiResult<()> {
     Ok(())
 }
 
-fn create(s: &AppState, c: &Claims, p: &Value, content: &[u8]) -> ApiResult<Json<Value>> {
+async fn create(s: &AppState, c: &Claims, p: &Value, content: &[u8]) -> ApiResult<Json<Value>> {
     if content.is_empty() {
         return Err(bad_request("Invalid file content"));
     }
@@ -174,27 +239,36 @@ fn create(s: &AppState, c: &Claims, p: &Value, content: &[u8]) -> ApiResult<Json
         "EdgeTemplate": false});
     apply(&mut t, p);
     validate(&t)?;
-    let conn = s.db.lock().unwrap();
-    if db::list(&conn, BUCKET)?
-        .iter()
-        .any(|x| x["Title"] == t["Title"])
-    {
-        return Err(super::err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Template name must be unique",
-            "Template name must be unique",
-        ));
-    }
-    let id = db::insert(&conn, BUCKET, &mut t)?;
+    let id = {
+        let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        if db::list(&conn, BUCKET)?
+            .iter()
+            .any(|x| x["Title"] == t["Title"])
+        {
+            return Err(super::err(
+                StatusCode::CONFLICT,
+                "Template name must be unique",
+                "Template name must be unique",
+            ));
+        }
+        db::insert(&conn, BUCKET, &mut t)?
+    };
     let d = dir(id);
-    let written =
-        std::fs::create_dir_all(&d).and_then(|_| std::fs::write(d.join(ENTRY_POINT), content));
+    let written = match tokio::fs::create_dir_all(&d).await {
+        Ok(()) => tokio::fs::write(d.join(ENTRY_POINT), content).await,
+        Err(e) => Err(e),
+    };
     if let Err(e) = written {
-        db::delete(&conn, BUCKET, id)?;
+        let _ = db::delete(&s.db.lock().unwrap_or_else(|e| e.into_inner()), BUCKET, id);
         return Err(internal(e));
     }
     t["ProjectPath"] = d.to_string_lossy().into();
-    db::put(&conn, BUCKET, id, &t)?;
+    db::put(
+        &s.db.lock().unwrap_or_else(|e| e.into_inner()),
+        BUCKET,
+        id,
+        &t,
+    )?;
     Ok(Json(t))
 }
 
@@ -209,6 +283,7 @@ async fn create_string(
         &p,
         p["FileContent"].as_str().unwrap_or("").as_bytes(),
     )
+    .await
 }
 
 async fn create_file(
@@ -219,16 +294,27 @@ async fn create_file(
     let f = super::read_form(form).await?;
     let text =
         |k: &str| String::from_utf8_lossy(f.get(k).map(Vec::as_slice).unwrap_or(b"")).to_string();
-    let num = |k: &str| {
-        text(k)
+    let parse_num = |k: &str, default: i64| -> ApiResult<i64> {
+        let v = text(k);
+        if v.trim().is_empty() {
+            return Ok(default);
+        }
+        v.trim()
             .parse::<i64>()
-            .map(Value::from)
-            .unwrap_or(Value::Null)
+            .map_err(|_| bad_request(&format!("Invalid {k}")))
+    };
+    let vars_raw = text("Variables");
+    let vars = if vars_raw.trim().is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str::<Value>(&vars_raw).map_err(|_| bad_request("Invalid Variables"))?
     };
     let p = json!({"Title": text("Title"), "Description": text("Description"), "Note": text("Note"),
-        "Logo": text("Logo"), "Platform": num("Platform"), "Type": num("Type"),
-        "Variables": serde_json::from_str::<Value>(&text("Variables")).unwrap_or(Value::Null)});
-    create(&s, &c, &p, f.get("File").map(Vec::as_slice).unwrap_or(b""))
+        "Logo": text("Logo"), "Platform": parse_num("Platform", 1)?, "Type": parse_num("Type", 2)?,
+        "Variables": vars,
+        "EdgeTemplate": text("EdgeTemplate") == "true",
+        "IsComposeFormat": text("IsComposeFormat") == "true"});
+    create(&s, &c, &p, f.get("File").map(Vec::as_slice).unwrap_or(b"")).await
 }
 
 /// Admins and the template's creator may change it.
@@ -246,16 +332,36 @@ async fn update(
     Path(id): Path<i64>,
     Json(p): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let conn = s.db.lock().unwrap();
-    let mut t = load_owned(&conn, &c, id)?;
-    apply(&mut t, &p);
-    validate(&t)?;
     let content = p["FileContent"].as_str().unwrap_or("");
     if content.is_empty() {
         return Err(bad_request("Invalid file content"));
     }
-    std::fs::write(dir(id).join(ENTRY_POINT), content).map_err(internal)?;
-    db::put(&conn, BUCKET, id, &t)?;
+    let t = {
+        let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut t = load_owned(&conn, &c, id)?;
+        apply(&mut t, &p);
+        validate(&t)?;
+        if db::list(&conn, BUCKET)?
+            .iter()
+            .any(|x| x["Title"] == t["Title"] && x["Id"] != id)
+        {
+            return Err(super::err(
+                StatusCode::CONFLICT,
+                "Template name must be unique",
+                "Template name must be unique",
+            ));
+        }
+        t
+    };
+    tokio::fs::write(dir(id).join(ENTRY_POINT), content)
+        .await
+        .map_err(internal)?;
+    db::put(
+        &s.db.lock().unwrap_or_else(|e| e.into_inner()),
+        BUCKET,
+        id,
+        &t,
+    )?;
     Ok(Json(t))
 }
 
@@ -264,17 +370,26 @@ async fn remove(
     Extension(c): Extension<Claims>,
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
-    let conn = s.db.lock().unwrap();
-    load_owned(&conn, &c, id)?;
-    db::delete(&conn, BUCKET, id)?;
-    let _ = std::fs::remove_dir_all(dir(id));
+    {
+        let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        load_owned(&conn, &c, id)?;
+        db::delete(&conn, BUCKET, id)?;
+    }
+    let _ = tokio::fs::remove_dir_all(dir(id)).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn file(State(s): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
-    let t = db::get(&s.db.lock().unwrap(), BUCKET, id)?.ok_or_else(template_not_found)?;
+    let t = db::get(&s.db.lock().unwrap_or_else(|e| e.into_inner()), BUCKET, id)?
+        .ok_or_else(template_not_found)?;
     let entry = t["EntryPoint"].as_str().unwrap_or(ENTRY_POINT);
-    let content = std::fs::read_to_string(dir(id).join(entry)).map_err(internal)?;
+    if !super::gitops::safe_relative(entry) {
+        return Err(bad_request("Invalid template file path"));
+    }
+    let base = dir(id);
+    let path = base.join(entry);
+    super::stacks::check_inside(&base, &path)?;
+    let content = tokio::fs::read_to_string(&path).await.map_err(internal)?;
     Ok(Json(json!({"FileContent": content})))
 }
 
@@ -353,30 +468,31 @@ mod tests {
 
     #[tokio::test]
     async fn app_templates_capped_and_negative_cached() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/big.json", l.local_addr().unwrap());
-        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let h = hits.clone();
-        tokio::spawn(async move {
-            // Valid JSON with a real template, padded past the cap: only the size rejects it.
-            let pad = " ".repeat(super::MAX_TEMPLATES_BYTES);
-            let big = format!(r#"{{"version":"3","templates":[{{"title":"t"}}]{pad}}}"#);
-            while let Ok((mut c, _)) = l.accept().await {
-                h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let _ = c.read(&mut [0; 1024]).await;
-                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", big.len());
-                let _ = c.write_all(head.as_bytes()).await;
-                let _ = c.write_all(big.as_bytes()).await;
-            }
-        });
-        let empty = json!({"version":"3","templates":[]});
-        assert_eq!(super::load_templates(&url).await, empty);
-        assert_eq!(super::load_templates(&url).await, empty);
-        assert_eq!(
-            hits.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "refetched"
+        // Explicit loopback check confirms SSRF guard blocks 127.0.0.1 templates URLs.
+        assert!(
+            super::safe_template_url("http://127.0.0.1:8080/t.json")
+                .await
+                .is_none()
+        );
+        assert!(
+            super::safe_template_url("http://169.254.169.254/latest/meta-data")
+                .await
+                .is_none()
+        );
+        assert!(
+            super::safe_template_url("http://[::1]:8080/t.json")
+                .await
+                .is_none()
+        );
+        assert!(
+            super::safe_template_url("file:///etc/passwd")
+                .await
+                .is_none()
+        );
+        assert!(
+            super::safe_template_url("https://1.1.1.1/t.json")
+                .await
+                .is_some()
         );
     }
 

@@ -966,8 +966,13 @@ fn service_object(p: &Value) -> Result<Value, String> {
             if let Some(n) = x["NodePort"].as_i64().filter(|n| *n != 0) {
                 o["nodePort"] = n.into();
             }
-            // The target port is always sent as a string, numeric or named.
-            o["targetPort"] = x["TargetPort"].as_str().unwrap_or("").into();
+            // Numeric target ports must be JSON integers; named ports stay strings; omit empty.
+            if let Some(tp) = x["TargetPort"].as_str().filter(|s| !s.is_empty()) {
+                o["targetPort"] = match tp.parse::<u16>().ok().filter(|n| *n > 0) {
+                    Some(n) => json!(n),
+                    None => json!(tp),
+                };
+            }
             o
         })
         .collect();
@@ -1002,14 +1007,39 @@ async fn service_write(
 ) -> ApiResult<Response> {
     let p: Value = serde_json::from_slice(body)
         .map_err(|e| err(StatusCode::BAD_REQUEST, SVC_BAD, &e.to_string()))?;
-    let o = service_object(&p).map_err(|d| err(StatusCode::BAD_REQUEST, SVC_BAD, &d))?;
+    let mut o = service_object(&p).map_err(|d| err(StatusCode::BAD_REQUEST, SVC_BAD, &d))?;
+    if p["Namespace"].as_str().unwrap_or("") != ns {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            SVC_BAD,
+            "service namespace in body does not match URL",
+        ));
+    }
     let t = cluster_for(s, c, id).await?.caller;
     let coll = ns_path("/api/v1", ns, "services");
     let (st, v) = if create {
         send(&t, "POST", &coll, Some(&o)).await?
     } else {
         let name = p["Name"].as_str().unwrap_or("");
-        send(&t, "PUT", &format!("{coll}/{}", encode(name)), Some(&o)).await?
+        let target = format!("{coll}/{}", super::kubernetes::encode_seg(name)?);
+        let (gst, cur) = send(&t, "GET", &target, None).await?;
+        if !gst.is_success() {
+            return Err(super::kubernetes::kube_err(
+                gst,
+                &cur,
+                "unable to find the service to update. Error: ",
+            ));
+        }
+        // Preserve resourceVersion and immutable clusterIP fields required by Kubernetes PUT.
+        if let Some(rv) = cur["metadata"]["resourceVersion"].as_str() {
+            o["metadata"]["resourceVersion"] = rv.into();
+        }
+        for k in ["clusterIP", "clusterIPs"] {
+            if !cur["spec"][k].is_null() {
+                o["spec"][k] = cur["spec"][k].clone();
+            }
+        }
+        send(&t, "PUT", &target, Some(&o)).await?
     };
     if st.is_success() {
         // Create answers 204; update answers an empty 200.
@@ -1020,6 +1050,7 @@ async fn service_write(
         });
     }
     let (code, m) = match (st.as_u16(), create) {
+        (400 | 422, _) => (StatusCode::BAD_REQUEST, SVC_BAD),
         (401 | 403, _) => (
             StatusCode::FORBIDDEN,
             "unauthorized access to the Kubernetes API. Error: ",
@@ -1087,9 +1118,13 @@ fn ingress_object(p: &Value, owner: &str) -> Result<Value, String> {
     let mut rules: Vec<(String, Vec<Value>)> = vec![];
     for path in p["Paths"].as_array().into_iter().flatten() {
         let host = path["Host"].as_str().unwrap_or("").to_string();
+        let port = match path["PortName"].as_str().filter(|s| !s.is_empty()) {
+            Some(name) => json!({"name": name}),
+            None => json!({"number": path["Port"].as_i64().unwrap_or(0)}),
+        };
         let item = json!({
             "path": path["Path"], "pathType": path["PathType"],
-            "backend": {"service": {"name": path["ServiceName"], "port": {"number": path["Port"].as_i64().unwrap_or(0)}}},
+            "backend": {"service": {"name": path["ServiceName"], "port": port}},
         });
         match rules.iter_mut().find(|(h, _)| *h == host) {
             Some((_, ps)) => ps.push(item),
@@ -1131,20 +1166,40 @@ async fn ingress_write(
     create: bool,
 ) -> ApiResult<StatusCode> {
     let p: Value = decode(body, BAD_PAYLOAD)?;
+    if p["Namespace"].as_str().unwrap_or("") != ns {
+        return Err(invalid(
+            BAD_PAYLOAD,
+            "ingress namespace in body does not match URL",
+        ));
+    }
     let owner = if create { c.username.as_str() } else { "" };
-    let o = ingress_object(&p, owner).map_err(|d| invalid(BAD_PAYLOAD, &d))?;
+    let mut o = ingress_object(&p, owner).map_err(|d| invalid(BAD_PAYLOAD, &d))?;
     let t = cluster_for(s, c, id).await?.caller;
     let coll = ns_path(NET, ns, "ingresses");
     let (st, v) = if create {
         send(&t, "POST", &coll, Some(&o)).await?
     } else {
         let name = p["Name"].as_str().unwrap_or("");
-        send(&t, "PUT", &format!("{coll}/{}", encode(name)), Some(&o)).await?
+        let target = format!("{coll}/{}", super::kubernetes::encode_seg(name)?);
+        let (gst, cur) = send(&t, "GET", &target, None).await?;
+        if !gst.is_success() {
+            return Err(super::kubernetes::kube_err(gst, &cur, INGRESS_NS_ERR));
+        }
+        if let Some(rv) = cur["metadata"]["resourceVersion"].as_str() {
+            o["metadata"]["resourceVersion"] = rv.into();
+        }
+        if let Some(existing_owner) =
+            cur["metadata"]["labels"]["io.rdockr.kubernetes.ingress.owner"].as_str()
+        {
+            o["metadata"]["labels"]["io.rdockr.kubernetes.ingress.owner"] = existing_owner.into();
+        }
+        send(&t, "PUT", &target, Some(&o)).await?
     };
     if st.is_success() {
         return Ok(StatusCode::NO_CONTENT);
     }
     let (code, m) = match (st.as_u16(), create) {
+        (400 | 422, _) => (StatusCode::BAD_REQUEST, BAD_PAYLOAD),
         (401 | 403, _) => (
             StatusCode::FORBIDDEN,
             "Unauthorized access to the Kubernetes API",
@@ -1340,9 +1395,40 @@ fn stored_classes(e: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// Writes `IngressClasses` into the environment (the UpdateTx of every controller handler).
+/// Persists newly discovered classes without overwriting concurrent admin `Blocked` changes.
+fn store_new_classes(s: &AppState, id: i64, discovered: &[Value], what: &str) -> ApiResult<()> {
+    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+    let fail = |d: &str| {
+        err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Unable to store {what} inside the database"),
+            d,
+        )
+    };
+    let mut e = db::get(&conn, endpoints::BUCKET, id)
+        .map_err(|x| fail(&x.to_string()))?
+        .ok_or_else(|| fail("object not found inside the database"))?;
+    let mut classes = stored_classes(&e);
+    let mut changed = false;
+    for d in discovered {
+        if !classes.iter().any(|c| c["Name"] == d["Name"]) {
+            classes.push(d.clone());
+            changed = true;
+        }
+    }
+    if changed {
+        if !e["Kubernetes"]["Configuration"].is_object() {
+            e["Kubernetes"]["Configuration"] = json!({});
+        }
+        e["Kubernetes"]["Configuration"]["IngressClasses"] = classes.into();
+        db::put(&conn, endpoints::BUCKET, id, &e).map_err(|x| fail(&x.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Writes `IngressClasses` into the environment (admin PUT handlers).
 fn store_classes(s: &AppState, id: i64, classes: Vec<Value>, what: &str) -> ApiResult<()> {
-    let conn = s.db.lock().unwrap();
+    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
     let fail = |d: &str| {
         err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1375,7 +1461,7 @@ async fn ingress_controllers(
     let e = endpoints::load_for(&s, &c, id)?;
     let mut ctrls = current_controllers(&s, &c, id, &e).await?;
     let updated = merge_classes(&mut ctrls, &stored_classes(&e), false, None);
-    store_classes(&s, id, updated, "found IngressClasses")?;
+    store_new_classes(&s, id, &updated, "found IngressClasses")?;
     if q.allowed_only {
         ctrls.retain(|x| x["Availability"] == true);
     }
@@ -1392,7 +1478,7 @@ async fn ingress_controllers_ns(
     let mut ctrls = current_controllers(&s, &c, id, &e).await?;
     let existing = stored_classes(&e);
     let updated = merge_classes(&mut ctrls, &existing, false, Some((&ns, per_ns)));
-    store_classes(&s, id, updated, "found IngressClasses")?;
+    store_new_classes(&s, id, &updated, "found IngressClasses")?;
     // The globally blocked classes are left out.
     ctrls.retain(|ctl| {
         !existing
@@ -1446,6 +1532,8 @@ async fn get_pvc(
     Extension(c): Extension<Claims>,
     Path((id, ns, name)): NsName,
 ) -> ApiResult<Json<Value>> {
+    let enc_ns = super::kubernetes::encode_seg(&ns)?;
+    let enc_name = super::kubernetes::encode_seg(&name)?;
     let cl = cluster_for(&s, &c, id).await?;
     if cl.namespaces.as_ref().is_some_and(|n| !n.contains(&ns)) {
         return Err(err(
@@ -1457,7 +1545,7 @@ async fn get_pvc(
     let (st, v) = send(
         &cl.admin,
         "GET",
-        &obj_path("/api/v1", &ns, "persistentvolumeclaims", &name),
+        &format!("/api/v1/namespaces/{enc_ns}/persistentvolumeclaims/{enc_name}"),
         None,
     )
     .await?;
@@ -1580,23 +1668,35 @@ async fn resize_pvc(
             ));
         }
     }
-    let t = cluster_for(&s, &c, id).await?.caller;
+    if !quantity_ok(&p.new_size) {
+        return Err(invalid(
+            bad,
+            &format!("invalid size format {:?}. Error: {QUANTITY_RE}", p.new_size),
+        ));
+    }
+    let cl = cluster_for(&s, &c, id).await?;
+    let t = &cl.caller;
     let fail = |st: StatusCode, d: String| {
         let code = match st.as_u16() {
+            400 | 422 => StatusCode::BAD_REQUEST,
             401 | 403 => StatusCode::FORBIDDEN,
             404 => StatusCode::NOT_FOUND,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let m = match code {
+            StatusCode::BAD_REQUEST => "invalid resize request",
             StatusCode::FORBIDDEN => "unauthorized access to the Kubernetes API",
             StatusCode::NOT_FOUND => "persistent volume claim not found",
             _ => "unable to resize persistent volume claim",
         };
         err(code, m, &d)
     };
-    let (ns, name) = (&p.namespace, &p.name);
+    let ns = &p.namespace;
+    let name = &p.name;
+    let _ = super::kubernetes::encode_seg(ns)?;
+    let _ = super::kubernetes::encode_seg(name)?;
     let path = obj_path("/api/v1", ns, "persistentvolumeclaims", name);
-    let (st, pvc) = send(&t, "GET", &path, None).await?;
+    let (st, pvc) = send(t, "GET", &path, None).await?;
     if !st.is_success() {
         return Err(fail(
             st,
@@ -1606,38 +1706,35 @@ async fn resize_pvc(
             ),
         ));
     }
-    if let Some(sc) = pvc["spec"]["storageClassName"].as_str() {
+    if let Some(sc) = pvc["spec"]["storageClassName"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
         let (st, v) = send(
-            &t,
+            &cl.admin,
             "GET",
-            &format!("/apis/storage.k8s.io/v1/storageclasses/{}", encode(sc)),
+            &format!(
+                "/apis/storage.k8s.io/v1/storageclasses/{}",
+                super::kubernetes::encode_seg(sc)?
+            ),
             None,
         )
         .await?;
         if !st.is_success() {
             return Err(fail(
                 st,
-                format!(
-                    "unable to get storage class {sc}. Error: unable to get storage class {sc}. Error: {}",
-                    msg(&v)
-                ),
+                format!("unable to get storage class {sc}. Error: {}", msg(&v)),
             ));
         }
         if v["allowVolumeExpansion"] != true {
             return Err(fail(
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::BAD_REQUEST,
                 format!("storage class {sc} does not allow volume expansion"),
             ));
         }
     }
-    if !quantity_ok(&p.new_size) {
-        return Err(fail(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("invalid size format {:?}. Error: {QUANTITY_RE}", p.new_size),
-        ));
-    }
     let patch = json!({"spec": {"resources": {"requests": {"storage": p.new_size}}}});
-    let (st, v) = send(&t, "PATCH", &path, Some(&patch)).await?;
+    let (st, v) = send(t, "PATCH", &path, Some(&patch)).await?;
     if !st.is_success() {
         return Err(fail(
             st,
@@ -1678,20 +1775,22 @@ async fn reclaim_policy(
             "missing reclaim policy from the request payload",
         ));
     }
-    let t = cluster_for(&s, &c, id).await?.caller;
-    let other = "unable to update reclaim policy";
     if !matches!(p.policy.as_str(), "Retain" | "Delete" | "Recycle") {
-        return Err(err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            other,
+        return Err(invalid(
+            bad,
             &format!(
                 "invalid reclaim policy {:?}: must be Retain, Delete, or Recycle",
                 p.policy
             ),
         ));
     }
+    let t = cluster_for(&s, &c, id).await?.caller;
+    let other = "unable to update reclaim policy";
     let patch = json!({"spec": {"persistentVolumeReclaimPolicy": p.policy}});
-    let path = format!("/api/v1/persistentvolumes/{}", encode(&p.name));
+    let path = format!(
+        "/api/v1/persistentvolumes/{}",
+        super::kubernetes::encode_seg(&p.name)?
+    );
     let (st, v) = send(&t, "PATCH", &path, Some(&patch)).await?;
     if !st.is_success() {
         let d = format!(
@@ -1715,11 +1814,16 @@ async fn get_pv(
     Extension(c): Extension<Claims>,
     Path((id, name)): Path<(i64, String)>,
 ) -> ApiResult<Json<Value>> {
+    let enc_name = super::kubernetes::encode_seg(&name)?;
     let cl = cluster_for(&s, &c, id).await?;
-    let path = format!("/api/v1/persistentvolumes/{}", encode(&name));
+    let path = format!("/api/v1/persistentvolumes/{enc_name}");
     let (st, v) = send(&cl.admin, "GET", &path, None).await?;
     let forbid = "unauthorized access to the Kubernetes API";
     if !st.is_success() {
+        // Return a uniform 403 for non-admins so PV names cannot be enumerated.
+        if cl.namespaces.is_some() {
+            return Err(err(StatusCode::FORBIDDEN, forbid, "access denied"));
+        }
         let d = format!("unable to get persistent volume {name}. Error: {}", msg(&v));
         return Err(read_err(
             st,
@@ -1731,17 +1835,8 @@ async fn get_pv(
     }
     if let Some(allowed) = &cl.namespaces {
         let claim = v["spec"]["claimRef"]["namespace"].as_str();
-        let d = match claim {
-            None => Some(format!(
-                "access to unbound persistent volume {name} is not authorized: unauthorized"
-            )),
-            Some(n) if !allowed.contains(n) => Some(format!(
-                "access to persistent volume {name} is not authorized: unauthorized"
-            )),
-            _ => None,
-        };
-        if let Some(d) = d {
-            return Err(err(StatusCode::FORBIDDEN, forbid, &d));
+        if claim.is_none_or(|n| !allowed.contains(n)) {
+            return Err(err(StatusCode::FORBIDDEN, forbid, "access denied"));
         }
     }
     Ok(Json(persistent_volume_info(&v)))
@@ -1888,19 +1983,19 @@ async fn image_pull_secrets(
 ) -> ApiResult<StatusCode> {
     let p: PullSecrets = decode(&body, "Invalid request payload")?;
     let t = cluster_for(&s, &c, id).await?.caller;
-    let path = obj_path("/api/v1", &ns, "serviceaccounts", &name);
+    let path = obj_path(
+        "/api/v1",
+        &super::kubernetes::encode_seg(&ns)?,
+        "serviceaccounts",
+        &super::kubernetes::encode_seg(&name)?,
+    );
     let (st, mut a) = send(&t, "GET", &path, None).await?;
     if !st.is_success() {
-        let d = format!("failed to get service account {name:?}: {}", msg(&a));
-        let (code, m) = if st == StatusCode::NOT_FOUND {
-            (StatusCode::NOT_FOUND, "Unable to find service account")
-        } else {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Unable to update image pull secrets",
-            )
-        };
-        return Err(err(code, m, &d));
+        return Err(super::kubernetes::kube_err(
+            st,
+            &a,
+            "Unable to update image pull secrets",
+        ));
     }
     a["imagePullSecrets"] = p
         .secret_names
@@ -1911,10 +2006,10 @@ async fn image_pull_secrets(
         .into();
     let (st, v) = send(&t, "PUT", &path, Some(&a)).await?;
     if !st.is_success() {
-        return Err(err(
-            StatusCode::INTERNAL_SERVER_ERROR,
+        return Err(super::kubernetes::kube_err(
+            st,
+            &v,
             "Unable to update image pull secrets",
-            &format!("failed to update service account {name:?}: {}", msg(&v)),
         ));
     }
     Ok(StatusCode::NO_CONTENT)
@@ -1941,6 +2036,12 @@ fn log_query(q: &HashMap<String, String>) -> ApiResult<String> {
             let n: i64 = v.parse().map_err(|e: std::num::ParseIntError| {
                 invalid(&format!("Invalid {k} query parameter"), &e.to_string())
             })?;
+            if n < 0 {
+                return Err(invalid(
+                    &format!("Invalid {k} query parameter"),
+                    "must be zero or positive",
+                ));
+            }
             out.push(format!("{k}={n}"));
         }
     }
@@ -2098,7 +2199,7 @@ mod tests {
             "Ports": [{"Name": "http", "Port": 80, "TargetPort": "8080", "NodePort": 0, "Protocol": "TCP"},
                       {"Port": 81, "TargetPort": "http"}]});
         let o = service_object(&svc).unwrap();
-        assert_eq!(o["spec"]["ports"][0]["targetPort"], "8080");
+        assert_eq!(o["spec"]["ports"][0]["targetPort"], 8080);
         assert_eq!(o["spec"]["ports"][1]["targetPort"], "http");
         assert!(o["spec"]["ports"][0].get("nodePort").is_none());
         assert_eq!(

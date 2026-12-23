@@ -1,7 +1,9 @@
 //! Kubernetes read routes: dashboard, node limits, RBAC check, ingress classes, pod and
 //! ReplicaSet lists, volumes and the kubeconfig download.
 use super::kube_access::{self, cluster_for};
-use super::kubernetes::{encode, list, ns_path, pvc_apps, pvc_detail, pvc_owners, quantity};
+use super::kubernetes::{
+    encode, encode_seg, list, ns_path, pvc_apps, pvc_detail, pvc_owners, quantity,
+};
 use super::kubernetes_resources::{persistent_volume_info, send};
 use super::kubernetes_write::{ListOptions, trim_for_read, with_selectors};
 use super::{ApiResult, Claims, access, endpoints, err, internal, settings};
@@ -90,7 +92,11 @@ async fn namespace_counts(t: &kube::Target, ns: &str) -> ApiResult<Option<[i64; 
         ns_path("/api/v1", ns, "persistentvolumeclaims"),
     ];
     for (i, p) in rest.iter().enumerate() {
-        out[i + 1] = count_of(t, p).await?.map_err(fail)?;
+        match count_of(t, p).await? {
+            Ok(n) => out[i + 1] = n,
+            Err((st, _)) if st == StatusCode::FORBIDDEN => out[i + 1] = 0,
+            Err(e) => return Err(fail(e)),
+        }
     }
     Ok(Some(out))
 }
@@ -101,23 +107,60 @@ async fn dashboard(
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     let cl = cluster_for(&s, &c, id).await?;
-    let all = kube::get_json(&cl.admin, "/api/v1/namespaces")
-        .await
-        .map_err(internal)?;
-    let names: Vec<String> = all["items"]
-        .as_array()
+    if cl.namespaces.is_none() {
+        // Admins use 7 cluster-wide count calls concurrently instead of 8 * N namespaces.
+        let fail = |(st, v): (StatusCode, Value)| {
+            cluster_err(
+                st,
+                &v,
+                "Unable to retrieve dashboard data",
+                "Unable to retrieve dashboard data",
+            )
+        };
+        let (ns, dep, ss, ds, svc, ing, cm, sec, pvc) = tokio::try_join!(
+            count_of(&cl.caller, "/api/v1/namespaces"),
+            count_of(&cl.caller, "/apis/apps/v1/deployments"),
+            count_of(&cl.caller, "/apis/apps/v1/statefulsets"),
+            count_of(&cl.caller, "/apis/apps/v1/daemonsets"),
+            count_of(&cl.caller, "/api/v1/services"),
+            count_of(&cl.caller, "/apis/networking.k8s.io/v1/ingresses"),
+            count_of(&cl.caller, "/api/v1/configmaps"),
+            count_of(&cl.caller, "/api/v1/secrets"),
+            count_of(&cl.caller, "/api/v1/persistentvolumeclaims"),
+        )?;
+        let apps = dep.map_err(fail)? + ss.map_err(fail)? + ds.map_err(fail)?;
+        return Ok(Json(json!({
+            "namespacesCount": ns.map_err(fail)?,
+            "applicationsCount": apps,
+            "servicesCount": svc.map_err(fail)?,
+            "ingressesCount": ing.map_err(fail)?,
+            "configMapsCount": cm.map_err(fail)?,
+            "secretsCount": sec.map_err(fail)?,
+            "volumesCount": pvc.map_err(fail)?,
+        })));
+    }
+    use futures_util::StreamExt;
+    let names: Vec<String> = cl
+        .namespaces
+        .clone()
+        .unwrap_or_default()
         .into_iter()
-        .flatten()
-        .filter_map(|n| n["metadata"]["name"].as_str().map(String::from))
         .collect();
-    let per_ns =
-        futures_util::future::try_join_all(names.iter().map(|n| namespace_counts(&cl.caller, n)))
-            .await?;
+    let per_ns: Vec<ApiResult<Option<[i64; 6]>>> = futures_util::stream::iter(names)
+        .map(|n| {
+            let caller = cl.caller.clone();
+            async move { namespace_counts(&caller, &n).await }
+        })
+        .buffer_unordered(8)
+        .collect()
+        .await;
     let (mut total, mut namespaces) = ([0i64; 6], 0);
-    for counts in per_ns.into_iter().flatten() {
-        namespaces += 1;
-        for (t, n) in total.iter_mut().zip(counts) {
-            *t += n;
+    for res in per_ns {
+        if let Some(counts) = res? {
+            namespaces += 1;
+            for (t, n) in total.iter_mut().zip(counts) {
+                *t += n;
+            }
         }
     }
     Ok(Json(json!({
@@ -143,6 +186,9 @@ fn nodes_limits_of(nodes: &[Value], pods: &[Value]) -> Value {
         );
     }
     for p in pods {
+        if matches!(p["status"]["phase"].as_str(), Some("Succeeded" | "Failed")) {
+            continue;
+        }
         let Some(l) = p["spec"]["nodeName"].as_str().and_then(|n| out.get_mut(n)) else {
             continue;
         };
@@ -175,7 +221,7 @@ async fn nodes_limits(
             })
         }
     };
-    let (nodes, pods) = (get("/api/v1/nodes").await?, get("/api/v1/pods").await?);
+    let (nodes, pods) = tokio::try_join!(get("/api/v1/nodes"), get("/api/v1/pods"))?;
     let items = |v: &Value| v["items"].as_array().cloned().unwrap_or_default();
     Ok(Json(nodes_limits_of(&items(&nodes), &items(&pods))))
 }
@@ -223,6 +269,32 @@ async fn rbac_enabled(
             })),
         )
     };
+    // Always clean up probe objects even if the client disconnects mid-request.
+    struct RbacCleanup {
+        t: kube::Target,
+        paths: Vec<String>,
+    }
+    impl Drop for RbacCleanup {
+        fn drop(&mut self) {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let t = self.t.clone();
+                let paths = std::mem::take(&mut self.paths);
+                rt.spawn(async move {
+                    for p in paths {
+                        let _ = send(&t, "DELETE", &p, None).await;
+                    }
+                });
+            }
+        }
+    }
+    let _guard = RbacCleanup {
+        t: t.clone(),
+        paths: vec![
+            format!("{rbac}/rolebindings/{binding}"),
+            format!("{rbac}/roles/{role}"),
+            format!("{base}/serviceaccounts/{sa}"),
+        ],
+    };
     call(
         "POST",
         format!("{base}/serviceaccounts"),
@@ -230,7 +302,6 @@ async fn rbac_enabled(
     )
     .await?
     .map_err(fail)?;
-    // The checks run before the cleanup, which always happens.
     let result = async {
         if review().await?.map_err(fail)?["status"]["allowed"] == true {
             return Ok(false);
@@ -255,13 +326,6 @@ async fn rbac_enabled(
         Ok(review().await?.map_err(fail)?["status"]["allowed"] == true)
     }
     .await;
-    for p in [
-        format!("{rbac}/rolebindings/{binding}"),
-        format!("{rbac}/roles/{role}"),
-        format!("{base}/serviceaccounts/{sa}"),
-    ] {
-        let _ = call("DELETE", p, None).await;
-    }
     result.map(Json)
 }
 
@@ -449,7 +513,7 @@ async fn volumes_in(
     let pvs = list(s, c, id, "/api/v1/persistentvolumes").await?;
     let classes = list(s, c, id, "/apis/storage.k8s.io/v1/storageclasses").await?;
     let apps = if with_apps {
-        pvc_apps(s, c, id, "").await?
+        pvc_apps(s, c, id, ns).await?
     } else {
         vec![]
     };
@@ -502,6 +566,8 @@ async fn volume_one(
     Extension(c): Extension<Claims>,
     Path((id, ns, name)): Path<(i64, String, String)>,
 ) -> ApiResult<Json<Value>> {
+    let enc_ns = encode_seg(&ns)?;
+    let enc_name = encode_seg(&name)?;
     let cl = cluster_for(&s, &c, id).await?;
     if cl.namespaces.as_ref().is_some_and(|n| !n.contains(&ns)) {
         return Err(err(
@@ -510,17 +576,13 @@ async fn volume_one(
             "namespace not allowed",
         ));
     }
-    let p = format!(
-        "{}/{}",
-        ns_path("/api/v1", &ns, "persistentvolumeclaims"),
-        name
-    );
-    let (st, pvc) = send(&cl.admin, "GET", &p, None).await?;
+    let p = format!("/api/v1/namespaces/{enc_ns}/persistentvolumeclaims/{enc_name}");
+    let (st, pvc) = send(&cl.caller, "GET", &p, None).await?;
     match st.as_u16() {
         404 => return Ok(Json(Value::Null)),
-        401 => {
+        401 | 403 => {
             return Err(err(
-                StatusCode::UNAUTHORIZED,
+                StatusCode::FORBIDDEN,
                 "Unauthorized access to volume",
                 pvc["message"].as_str().unwrap_or(""),
             ));
@@ -558,12 +620,17 @@ async fn config(
     Query(q): Query<ConfigQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let ids = |v: &Option<String>| -> Vec<i64> {
-        v.as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default()
+    let parse_ids = |k: &str, v: &Option<String>| -> ApiResult<Vec<i64>> {
+        let Some(raw) = v.as_deref().filter(|s| !s.is_empty()) else {
+            return Ok(vec![]);
+        };
+        serde_json::from_str(raw)
+            .map_err(|_| super::bad_request(&format!("Invalid '{k}' parameter")))
     };
-    let (only, exclude) = (ids(&q.ids), ids(&q.exclude_ids));
+    let (only, exclude) = (
+        parse_ids("ids", &q.ids)?,
+        parse_ids("excludeIds", &q.exclude_ids)?,
+    );
     if !only.is_empty() && !exclude.is_empty() {
         let m = "Can't provide both 'ids' and 'excludeIds' parameters";
         return Err(err(StatusCode::BAD_REQUEST, m, "invalid parameters"));
@@ -601,9 +668,14 @@ async fn config(
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("localhost");
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| matches!(*s, "http" | "https"))
+        .unwrap_or("http");
     let token = kubeconfig_token(&s, &c)?;
     let sa = kube_access::sa_name(&s.instance_id, c.id);
-    let doc = kubeconfig(host, &sa, &token, &envs);
+    let doc = kubeconfig(scheme, host, &sa, &token, &envs);
     let suffix = match envs.as_slice() {
         [one] => one["Name"].as_str().unwrap_or("").to_string(),
         _ => "kubeconfig".into(),
@@ -640,17 +712,19 @@ async fn config(
     })
 }
 
-/// The caller's session claims with the `KubeconfigExpiry`
+/// The caller's session claims with `scope: "kubeconfig"` and the `KubeconfigExpiry`
 /// lifetime ("0" = no expiry, here ten years since the token must carry `exp`).
 fn kubeconfig_token(s: &AppState, c: &Claims) -> ApiResult<String> {
     use jsonwebtoken::{Algorithm, EncodingKey, Header};
-    let expiry = settings::load(&s.db.lock().unwrap())?["KubeconfigExpiry"]
-        .as_str()
-        .and_then(settings::parse_duration)
-        .unwrap_or(10 * 365 * 24 * 3600);
+    let expiry =
+        settings::load(&s.db.lock().unwrap_or_else(|e| e.into_inner()))?["KubeconfigExpiry"]
+            .as_str()
+            .and_then(settings::parse_duration)
+            .unwrap_or(10 * 365 * 24 * 3600);
     let now = super::now_secs();
     let claims = Claims {
-        exp: now + expiry,
+        scope: "kubeconfig".into(),
+        exp: now.saturating_add(expiry),
         iat: now,
         jti: uuid::Uuid::new_v4().to_string(),
         ..c.clone()
@@ -661,7 +735,7 @@ fn kubeconfig_token(s: &AppState, c: &Claims) -> ApiResult<String> {
 }
 
 /// One cluster, context and user per environment.
-fn kubeconfig(host: &str, sa: &str, token: &str, envs: &[Value]) -> Value {
+fn kubeconfig(scheme: &str, host: &str, sa: &str, token: &str, envs: &[Value]) -> Value {
     let mut clusters = vec![];
     let mut contexts = vec![];
     let mut users = vec![];
@@ -671,7 +745,7 @@ fn kubeconfig(host: &str, sa: &str, token: &str, envs: &[Value]) -> Value {
         let user = format!("{sa}-{id}");
         clusters.push(
             json!({"name": format!("rdockr-cluster-{name}"), "cluster": {
-            "server": format!("https://{host}/api/endpoints/{id}/kubernetes")}}),
+            "server": format!("{scheme}://{host}/api/endpoints/{id}/kubernetes")}}),
         );
         contexts.push(json!({"name": format!("rdockr-ctx-{name}"), "context": {
             "cluster": format!("rdockr-cluster-{name}"), "user": user}}));
@@ -784,7 +858,13 @@ mod tests {
     #[test]
     fn kubeconfig_yaml() {
         let envs = [json!({"Id": 3, "Name": "k3s"})];
-        let doc = kubeconfig("rd.example:9443", "rdockr-sa-user-i-2", "tok", &envs);
+        let doc = kubeconfig(
+            "https",
+            "rd.example:9443",
+            "rdockr-sa-user-i-2",
+            "tok",
+            &envs,
+        );
         assert_eq!(doc["current-context"], "rdockr-ctx-k3s");
         assert_eq!(
             doc["clusters"][0]["cluster"]["server"],
@@ -854,12 +934,9 @@ mod tests {
                 .unwrap()
                 .ends_with(&format!("-{bob}-{}", ids[1]))
         );
-        // The token is bob's own rdockr token, accepted by the API as bob.
-        let (code, me) = call(&app, "GET", "/api/users/me", Some(&token), json!(null)).await;
-        assert_eq!(
-            (code, me["Username"].as_str()),
-            (StatusCode::OK, Some("bob"))
-        );
+        // The kubeconfig token is scoped strictly to Kubernetes proxy routes, not /api/users/me.
+        let (code, _) = call(&app, "GET", "/api/users/me", Some(&token), json!(null)).await;
+        assert_eq!(code, StatusCode::FORBIDDEN);
         let uri = format!("/api/kubernetes/config?ids=[{}]&excludeIds=[1]", ids[0]);
         let (code, _) = call(&app, "GET", &uri, t, json!(null)).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);

@@ -1,7 +1,7 @@
 //! `/api/websocket/exec` and `/api/websocket/attach`: the container console. The websocket is
 //! bridged to the engine's hijacked exec/attach stream; output goes out as text frames because
 //! the frontend feeds `e.data` to a TextEncoder.
-use super::{ApiResult, auth, bad_request, docker::socket_of, endpoints, err, require_admin};
+use super::{ApiResult, auth, bad_request, docker::socket_of, endpoints, err};
 use crate::AppState;
 use axum::{
     Router,
@@ -9,7 +9,7 @@ use axum::{
         Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection},
     },
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::Response,
     routing::get,
 };
@@ -17,7 +17,7 @@ use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Open routes (auth checked in the handler): the browser cannot set an Authorization header on a websocket, so the token
-/// comes from the cookie or the `token` query parameter and is checked here.
+/// comes from the cookie (with Origin check) or the `token` query parameter and is checked here.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/websocket/exec", get(exec))
@@ -41,31 +41,31 @@ pub fn valid_id(id: &str) -> bool {
         && !id.starts_with('.')
 }
 
-fn engine_socket(s: &AppState, mut headers: HeaderMap, p: &Params) -> ApiResult<serde_json::Value> {
-    if let Some(t) = &p.token {
-        let v = format!("Bearer {t}")
-            .parse()
-            .map_err(|_| bad_request("Invalid token"))?;
-        headers.insert(header::AUTHORIZATION, v);
-    }
-    let c = auth::current(s, &headers).ok_or_else(|| {
-        err(
-            StatusCode::UNAUTHORIZED,
-            "Unauthorized",
-            "A valid authorisation token is missing",
-        )
-    })?;
-    // shortcut: same rule as the Docker proxy, admins only until Phase 3 access lists.
-    require_admin(&c)?;
+async fn engine_socket(
+    s: &AppState,
+    headers: &HeaderMap,
+    p: &Params,
+    is_exec: bool,
+) -> ApiResult<(super::Claims, serde_json::Value)> {
+    let c = auth::ws_claims(s, headers, p.token.as_deref())?;
+    let e = endpoints::load_for(s, &c, p.endpoint_id)?;
     if !valid_id(&p.id) {
         return Err(bad_request("Invalid identifier"));
     }
-    let e = endpoints::load(s, p.endpoint_id)?;
-    // Local sockets and remote tcp:// engines; Edge has no hijack through its tunnel yet.
-    if e["Type"] == super::edge::EDGE_DOCKER {
+    // Only Docker API environments (unix:// or tcp://); Edge and Kubernetes have no Docker hijack.
+    if e["Type"] != 1 {
+        return Err(err(
+            StatusCode::NOT_IMPLEMENTED,
+            "Unsupported environment",
+            "Container console is only supported on Docker API environments",
+        ));
+    }
+    let url = e["URL"].as_str().unwrap_or("");
+    if !url.starts_with("tcp://") {
         socket_of(&e)?;
     }
-    Ok(e)
+    super::docker_access::check_ws_access(s, &c, &e, is_exec, &p.id).await?;
+    Ok((c, e))
 }
 
 async fn exec(
@@ -74,8 +74,9 @@ async fn exec(
     Query(p): Query<Params>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> ApiResult<Response> {
-    let socket = engine_socket(&s, headers, &p)?;
+    let (c, socket) = engine_socket(&s, &headers, &p, true).await?;
     let ws = ws.map_err(|e| bad_request(&e.body_text()))?;
+    super::activity::record(&s, &c.username, "exec", "/api/websocket/exec", 101);
     let path = format!("/exec/{}/start", p.id);
     let body = r#"{"Detach":false,"Tty":true}"#.to_string();
     Ok(ws.on_upgrade(move |w| bridge(w, socket, path, body)))
@@ -87,8 +88,9 @@ async fn attach(
     Query(p): Query<Params>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> ApiResult<Response> {
-    let socket = engine_socket(&s, headers, &p)?;
+    let (c, socket) = engine_socket(&s, &headers, &p, false).await?;
     let ws = ws.map_err(|e| bad_request(&e.body_text()))?;
+    super::activity::record(&s, &c.username, "attach", "/api/websocket/attach", 101);
     let path = format!(
         "/containers/{}/attach?logs=0&stream=1&stdin=1&stdout=1&stderr=1",
         p.id
@@ -107,8 +109,15 @@ async fn bridge(mut ws: WebSocket, socket: serde_json::Value, path: String, body
     let (mut rd, mut wr) = tokio::io::split(io);
     let mut buf = vec![0u8; 8192];
     let mut pending: Vec<u8> = Vec::new();
+    let mut ping = tokio::time::interval(std::time::Duration::from_secs(30));
+    ping.tick().await;
     loop {
         tokio::select! {
+            _ = ping.tick() => {
+                if ws.send(Message::Ping(Default::default())).await.is_err() {
+                    break;
+                }
+            }
             n = rd.read(&mut buf) => match n {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
@@ -132,13 +141,19 @@ async fn bridge(mut ws: WebSocket, socket: serde_json::Value, path: String, body
 }
 
 /// Takes the decodable prefix of `buf` as text, keeping an incomplete trailing UTF-8 sequence
-/// for the next read; invalid bytes become U+FFFD.
+/// for the next read (even if an earlier byte was invalid); invalid bytes become U+FFFD.
 pub(crate) fn take_utf8(buf: &mut Vec<u8>) -> String {
-    let keep = match std::str::from_utf8(buf) {
-        Ok(_) => 0,
-        Err(e) if e.error_len().is_none() => buf.len() - e.valid_up_to(),
-        Err(_) => 0,
-    };
+    let mut keep = 0;
+    for back in 1..=buf.len().min(3) {
+        let idx = buf.len() - back;
+        if let Err(e) = std::str::from_utf8(&buf[idx..])
+            && e.error_len().is_none()
+            && e.valid_up_to() == 0
+        {
+            keep = back;
+            break;
+        }
+    }
     let tail = buf.split_off(buf.len() - keep);
     let text = String::from_utf8_lossy(buf).into_owned();
     *buf = tail;
@@ -164,6 +179,11 @@ mod tests {
         b.push(0xa9);
         assert_eq!(take_utf8(&mut b), "é");
         assert!(b.is_empty());
+
+        // Invalid byte before a trailing incomplete UTF-8 sequence must still preserve the tail.
+        let mut mixed = vec![0xff, b'a', 0xc3];
+        assert_eq!(take_utf8(&mut mixed), "\u{fffd}a");
+        assert_eq!(mixed, vec![0xc3]);
     }
 
     #[tokio::test]

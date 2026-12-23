@@ -4,18 +4,26 @@
 //! agent, with rdockr's agent signature headers.
 use axum::{
     body::Body,
-    http::{Request, Response, StatusCode},
+    http::{HeaderMap, Request, Response, StatusCode},
 };
 use hyper_util::rt::TokioIo;
-use std::sync::Arc;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const REQ_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_REQ_BODY: usize = 10 << 20;
+const MAX_RES_BODY: usize = 64 << 20;
+
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
-#[derive(Default, Debug, PartialEq, Clone)]
+#[derive(Default, Debug, PartialEq, Eq, Hash, Clone)]
 pub struct Creds {
     pub token: Option<String>,
     pub ca: Option<Vec<u8>>,
@@ -29,10 +37,13 @@ pub enum Target {
     /// Cluster API base URL and the credentials rdockr itself uses.
     Local { base: String, creds: Creds },
     /// `https://host:port` of an agent; `user_token` makes the agent act as that
-    /// service account instead of its own.
+    /// service account instead of its own. `fingerprint` pins the agent's leaf TLS certificate
+    /// SHA-256 hex unless `insecure` is explicitly enabled (or Edge tunnel uses plain HTTP).
     Agent {
         base: String,
         user_token: Option<String>,
+        fingerprint: Option<String>,
+        insecure: bool,
     },
 }
 
@@ -50,9 +61,16 @@ impl Target {
                     ..Default::default()
                 },
             },
-            Target::Agent { base, .. } => Target::Agent {
+            Target::Agent {
+                base,
+                fingerprint,
+                insecure,
+                ..
+            } => Target::Agent {
                 base: base.clone(),
                 user_token: Some(token.to_string()),
+                fingerprint: fingerprint.clone(),
+                insecure: *insecure,
             },
         }
     }
@@ -74,20 +92,32 @@ pub fn local(url: &str) -> Result<Target, BoxError> {
     let dir = sa_dir();
     let token = std::fs::read_to_string(format!("{dir}/token"))
         .map_err(|e| format!("service account token: {e}"))?;
+    let ca_path = format!("{dir}/ca.crt");
+    let ca = match std::fs::read(&ca_path) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("service account ca.crt: {e}").into()),
+    };
     Ok(Target::Local {
         base: url.to_string(),
         creds: Creds {
             token: Some(token.trim().to_string()),
-            ca: std::fs::read(format!("{dir}/ca.crt")).ok(),
+            ca,
             ..Default::default()
         },
     })
 }
 
-pub fn agent(url: &str) -> Target {
+pub fn agent(url: &str, fingerprint: Option<String>, insecure: bool) -> Target {
+    let host = url
+        .trim_start_matches("tcp://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/');
     Target::Agent {
-        base: format!("https://{}", url.trim_start_matches("tcp://")),
+        base: format!("https://{host}"),
         user_token: None,
+        fingerprint: fingerprint.filter(|s| !s.is_empty()),
+        insecure,
     }
 }
 
@@ -143,23 +173,31 @@ pub async fn forward(t: &Target, path_and_query: &str, req: Request<Body>) -> Re
 
 /// GETs a cluster API path as rdockr itself and parses the JSON answer; non-2xx is an error.
 pub async fn get_json(t: &Target, path: &str) -> Result<serde_json::Value, BoxError> {
-    let res = try_forward(t, path, Request::new(Body::empty()), "rdockr").await?;
-    let status = res.status();
-    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    if !status.is_success() {
-        return Err(format!("{path}: {status}: {}", String::from_utf8_lossy(&bytes)).into());
-    }
-    Ok(serde_json::from_slice(&bytes)?)
+    tokio::time::timeout(REQ_TIMEOUT, async {
+        let res = try_forward(t, path, Request::new(Body::empty()), "rdockr").await?;
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), MAX_RES_BODY).await?;
+        if !status.is_success() {
+            return Err(format!("{path}: {status}: {}", String::from_utf8_lossy(&bytes)).into());
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    })
+    .await
+    .map_err(|_| -> BoxError { format!("{path}: request timed out").into() })?
 }
 
 /// GETs a path as rdockr and returns the status and raw body (for non-JSON answers like `/metrics`).
 pub async fn get_raw(t: &Target, path: &str) -> Result<(StatusCode, axum::body::Bytes), BoxError> {
-    let res = try_forward(t, path, Request::new(Body::empty()), "rdockr").await?;
-    let status = res.status();
-    Ok((
-        status,
-        axum::body::to_bytes(res.into_body(), 64 << 20).await?,
-    ))
+    tokio::time::timeout(REQ_TIMEOUT, async {
+        let res = try_forward(t, path, Request::new(Body::empty()), "rdockr").await?;
+        let status = res.status();
+        Ok((
+            status,
+            axum::body::to_bytes(res.into_body(), MAX_RES_BODY).await?,
+        ))
+    })
+    .await
+    .map_err(|_| -> BoxError { format!("{path}: request timed out").into() })?
 }
 
 /// Sends one JSON request as `reason` (agents only) and returns the status and parsed body
@@ -171,28 +209,37 @@ pub async fn send(
     body: Option<&serde_json::Value>,
     reason: &str,
 ) -> Result<(StatusCode, serde_json::Value), BoxError> {
-    let mut req = Request::builder().method(method);
-    if body.is_some() {
-        let ct = if method == "PATCH" {
-            "application/strategic-merge-patch+json"
-        } else {
-            "application/json"
-        };
-        req = req.header("content-type", ct);
-    }
-    let req = req.body(Body::from(body.map(|b| b.to_string()).unwrap_or_default()))?;
-    let res = try_forward(t, path, req, reason).await?;
-    let status = res.status();
-    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    Ok((status, serde_json::from_slice(&bytes).unwrap_or_default()))
+    tokio::time::timeout(REQ_TIMEOUT, async {
+        let mut req = Request::builder().method(method);
+        if body.is_some() {
+            let ct = if method == "PATCH" {
+                "application/strategic-merge-patch+json"
+            } else {
+                "application/json"
+            };
+            req = req.header("content-type", ct);
+        }
+        let req = req.body(Body::from(body.map(|b| b.to_string()).unwrap_or_default()))?;
+        let res = try_forward(t, path, req, reason).await?;
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), MAX_RES_BODY).await?;
+        Ok((status, serde_json::from_slice(&bytes).unwrap_or_default()))
+    })
+    .await
+    .map_err(|_| -> BoxError { format!("{path}: request timed out").into() })?
 }
 
 /// Opens a (TLS) connection to the target; returns the stream, the host header value and the
 /// path prefix requests need on that target.
-pub async fn connect(t: &Target) -> Result<(Box<dyn Io>, String, &'static str), BoxError> {
-    let (base, creds, prefix) = match t {
-        Target::Local { base, creds } => (base, Some(creds), ""),
-        Target::Agent { base, .. } => (base, None, "/kubernetes"),
+pub async fn connect(t: &Target) -> Result<(Box<dyn Io>, String, String), BoxError> {
+    let (base, creds, pin, agent_insecure, base_prefix) = match t {
+        Target::Local { base, creds } => (base, Some(creds), None, false, ""),
+        Target::Agent {
+            base,
+            fingerprint,
+            insecure,
+            ..
+        } => (base, None, fingerprint.as_deref(), *insecure, "/kubernetes"),
     };
     let uri: hyper::Uri = base.parse()?;
     let tls = match uri.scheme_str() {
@@ -201,31 +248,45 @@ pub async fn connect(t: &Target) -> Result<(Box<dyn Io>, String, &'static str), 
         _ => return Err("cluster URL must be http:// or https://".into()),
     };
     let host = uri.host().ok_or("cluster URL has no host")?.to_string();
+    let bare_host = host.trim_matches(['[', ']']).to_string();
     let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
-    let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
+    let prefix = format!("{}{base_prefix}", uri.path().trim_end_matches('/'));
     let authority = format!("{host}:{port}");
-    if !tls {
-        return Ok((Box::new(tcp), authority, prefix));
-    }
-    // Agents are reached with InsecureSkipVerify (the agent's cert is self-signed).
-    let default = Creds {
-        insecure: true,
-        ..Default::default()
-    };
-    let stream = tls_connector(creds.unwrap_or(&default))?
-        .connect(
-            rustls::pki_types::ServerName::try_from(host.trim_matches(['[', ']']).to_string())?,
-            tcp,
-        )
-        .await?;
-    Ok((Box::new(stream), authority, prefix))
+    let stream: Box<dyn Io> = tokio::time::timeout(CONNECT_TIMEOUT, async {
+        let tcp = tokio::net::TcpStream::connect((bare_host.as_str(), port)).await?;
+        if !tls {
+            return Ok::<Box<dyn Io>, BoxError>(Box::new(tcp));
+        }
+        let connector = match creds {
+            Some(c) => tls_connector_cached(c, None)?,
+            None if agent_insecure => tls_connector_cached(
+                &Creds {
+                    insecure: true,
+                    ..Default::default()
+                },
+                None,
+            )?,
+            None => {
+                let fp = pin
+                    .ok_or("Kubernetes agent has no pinned TLS fingerprint (re-add or enable TLSSkipVerify)")?;
+                tls_connector_cached(&Creds::default(), Some(fp))?
+            }
+        };
+        let stream = connector
+            .connect(rustls::pki_types::ServerName::try_from(bare_host)?, tcp)
+            .await?;
+        Ok(Box::new(stream))
+    })
+    .await
+    .map_err(|_| -> BoxError { "timed out connecting to Kubernetes API".into() })??;
+    Ok((stream, authority, prefix))
 }
 
 /// Sets the request's target credentials: the bearer token for a cluster, the signature
 /// headers for an agent. `body` is the exact body sent (agents sign it).
 pub fn authorize(
     t: &Target,
-    h: &mut axum::http::HeaderMap,
+    h: &mut HeaderMap,
     method: &str,
     path_and_query: &str,
     body: &[u8],
@@ -261,6 +322,44 @@ pub fn authorize(
     Ok(())
 }
 
+/// Strips hop-by-hop headers (plus any named in `Connection`) and any client-supplied
+/// `X-RdockrAgent-*` headers so callers cannot smuggle headers to agents or break framing.
+pub fn strip_proxy_headers(h: &mut HeaderMap) {
+    let conn_extra: Vec<String> = h
+        .get_all("connection")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for k in [
+        "cookie",
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "authorization",
+        "upgrade",
+        "transfer-encoding",
+        "content-length",
+        "te",
+        "trailer",
+    ] {
+        h.remove(k);
+    }
+    for k in conn_extra {
+        h.remove(k.as_str());
+    }
+    for k in h
+        .keys()
+        .filter(|k| k.as_str().starts_with("x-rdockragent-"))
+        .cloned()
+        .collect::<Vec<_>>()
+    {
+        h.remove(k);
+    }
+}
+
 async fn try_forward(
     t: &Target,
     path_and_query: &str,
@@ -271,13 +370,10 @@ async fn try_forward(
     let (io, authority, prefix) = connect(t).await?;
     let full = format!("{prefix}{path_and_query}");
     // Agents sign the body, so buffer it; kube API request bodies are small manifests.
-    let body = axum::body::to_bytes(body, 64 << 20).await?;
+    let body = axum::body::to_bytes(body, MAX_REQ_BODY).await?;
     parts.uri = full.parse()?;
     let h = &mut parts.headers;
-    // rdockr's own credentials must never reach the cluster.
-    for k in ["cookie", "connection", "authorization", "upgrade"] {
-        h.remove(k);
-    }
+    strip_proxy_headers(h);
     h.insert("host", authority.parse()?);
     authorize(t, h, parts.method.as_str(), &full, &body, reason)?;
     let req = Request::from_parts(parts, Body::from(body));
@@ -286,22 +382,99 @@ async fn try_forward(
     Ok(sender.send_request(req).await?.map(Body::new))
 }
 
+#[derive(Hash, PartialEq, Eq)]
+struct CacheKey {
+    creds: Creds,
+    pin: Option<String>,
+}
+
+static TLS_CACHE: LazyLock<Mutex<HashMap<CacheKey, tokio_rustls::TlsConnector>>> =
+    LazyLock::new(Default::default);
+
+fn tls_connector_cached(
+    c: &Creds,
+    pin: Option<&str>,
+) -> Result<tokio_rustls::TlsConnector, BoxError> {
+    let key = CacheKey {
+        creds: c.clone(),
+        pin: pin.map(str::to_ascii_lowercase),
+    };
+    if let Some(conn) = TLS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(conn);
+    }
+    let conn = build_tls_connector(c, key.pin.as_deref())?;
+    let mut cache = TLS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 128 {
+        cache.clear();
+    }
+    cache.insert(key, conn.clone());
+    Ok(conn)
+}
+
 pub fn tls_connector(c: &Creds) -> Result<tokio_rustls::TlsConnector, BoxError> {
+    build_tls_connector(c, None)
+}
+
+fn load_system_roots(roots: &mut rustls::RootCertStore) -> Result<(), BoxError> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let mut paths: Vec<String> = Vec::new();
+    if let Ok(env) = std::env::var("SSL_CERT_FILE")
+        && !env.is_empty()
+    {
+        paths.push(env);
+    }
+    paths.extend(
+        [
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/cert.pem",
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
+    for p in paths {
+        if let Ok(bytes) = std::fs::read(&p) {
+            for cert in CertificateDer::pem_slice_iter(&bytes) {
+                let _ = roots.add(cert?);
+            }
+            if !roots.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+    Err("no system root CA bundle found".into())
+}
+
+fn build_tls_connector(
+    c: &Creds,
+    pin: Option<&str>,
+) -> Result<tokio_rustls::TlsConnector, BoxError> {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-    // ring is deprecated in rustls for lacking post-quantum key exchange; it builds without
-    // cmake/clang, which aws-lc-rs would need. shortcut: switch to aws-lc-rs once the build image has them.
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?;
     let builder = if c.insecure {
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
+    } else if let Some(fp) = pin {
+        let fp = crate::agent::normalize_fingerprint(fp)?;
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinVerify(provider, fp)))
     } else {
         let mut roots = rustls::RootCertStore::empty();
-        for cert in CertificateDer::pem_slice_iter(c.ca.as_deref().unwrap_or_default()) {
-            roots.add(cert?)?;
+        if let Some(ca) = &c.ca {
+            for cert in CertificateDer::pem_slice_iter(ca) {
+                roots.add(cert?)?;
+            }
+        } else {
+            load_system_roots(&mut roots)?;
         }
         builder.with_root_certificates(roots)
     };
@@ -315,7 +488,60 @@ pub fn tls_connector(c: &Creds) -> Result<tokio_rustls::TlsConnector, BoxError> 
     Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
 }
 
-/// Accepts any server certificate (agents and `insecure-skip-tls-verify` clusters) while
+/// Pins a Kubernetes agent's leaf certificate SHA-256 fingerprint while still checking signatures.
+#[derive(Debug)]
+struct PinVerify(Arc<rustls::crypto::CryptoProvider>, String);
+
+impl rustls::client::danger::ServerCertVerifier for PinVerify {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let got = crate::agentsign::hex(&Sha256::digest(end_entity.as_ref()));
+        if crate::api::auth::constant_time_eq(got.as_bytes(), self.1.as_bytes()) {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(format!(
+                "agent certificate fingerprint mismatch: got {got}"
+            )))
+        }
+    }
+    fn verify_tls12_signature(
+        &self,
+        m: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            m,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            m,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// Accepts any server certificate (`insecure-skip-tls-verify` clusters) while
 /// still checking the handshake signatures.
 #[derive(Debug)]
 struct NoVerify(Arc<rustls::crypto::CryptoProvider>);
@@ -403,9 +629,9 @@ mod tests {
             (creds.token.as_deref(), creds.ca.as_deref()),
             (Some("user"), Some(&b"CA"[..]))
         );
-        let mut h = axum::http::HeaderMap::new();
+        let mut h = HeaderMap::new();
         authorize(
-            &agent("10.0.0.1:9001").as_user("sa"),
+            &agent("https://10.0.0.1:9001/", None, true).as_user("sa"),
             &mut h,
             "GET",
             "/kubernetes/api",
@@ -417,5 +643,83 @@ mod tests {
         assert!(h.contains_key("X-RdockrAgent-Signature"));
         assert!(!h.contains_key("X-RdockrAgent-Privileged-Reason"));
         assert!(!h.contains_key("X-RdockrAgent-Request-Signature"));
+        assert!(matches!(
+            agent("https://10.0.0.1:9001/", None, true),
+            Target::Agent { base, .. } if base == "https://10.0.0.1:9001"
+        ));
+    }
+
+    #[test]
+    fn strip_proxy_headers_removes_agent_and_hop_headers() {
+        let mut h = HeaderMap::new();
+        h.insert("x-rdockragent-target", "evil".parse().unwrap());
+        h.insert("x-rdockragent-sa-token", "spoof".parse().unwrap());
+        h.insert("transfer-encoding", "chunked".parse().unwrap());
+        h.insert("content-length", "42".parse().unwrap());
+        h.insert("connection", "x-custom-hop".parse().unwrap());
+        h.insert("x-custom-hop", "gone".parse().unwrap());
+        h.insert("accept", "application/json".parse().unwrap());
+        strip_proxy_headers(&mut h);
+        assert!(!h.contains_key("x-rdockragent-target"));
+        assert!(!h.contains_key("x-rdockragent-sa-token"));
+        assert!(!h.contains_key("transfer-encoding"));
+        assert!(!h.contains_key("content-length"));
+        assert!(!h.contains_key("x-custom-hop"));
+        assert_eq!(h["accept"], "application/json");
+    }
+
+    #[tokio::test]
+    async fn connect_preserves_base_path_and_handles_ipv6() {
+        use axum::{Router, routing::get};
+        let app = Router::new().route("/k8s/clusters/c1/ping", get(|| async { "ok" }));
+        let Ok(l) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let t = Target::Local {
+            base: format!("http://[::1]:{port}/k8s/clusters/c1/"),
+            creds: Creds::default(),
+        };
+        let (status, body) = get_raw(&t, "/ping").await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&body[..], b"ok");
+    }
+
+    #[tokio::test]
+    async fn agent_pin_verifies_cert_fingerprint() {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let fp = crate::agent::fingerprint(ck.cert.der().as_ref());
+        let ok_conn = build_tls_connector(&Creds::default(), Some(&fp)).unwrap();
+        let bad_conn = build_tls_connector(&Creds::default(), Some(&"00".repeat(32))).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![ck.cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::try_from(ck.signing_key.serialize_der()).unwrap(),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((s, _)) = l.accept().await {
+                    let _ = acceptor.accept(s).await;
+                }
+            }
+        });
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let s1 = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        assert!(ok_conn.connect(name.clone(), s1).await.is_ok());
+        let s2 = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        assert!(bad_conn.connect(name, s2).await.is_err());
     }
 }
