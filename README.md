@@ -4,7 +4,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg">
-  <img alt="rdockr: Docker, Swarm and Kubernetes. One container." src=".github/assets/banner-light.svg" width="100%">
+  <img alt="rdockr: Docker, Swarm and Kubernetes. One small Rust container." src=".github/assets/banner-light.svg" width="100%">
 </picture>
 
 **Manage Docker, Swarm and Kubernetes from one small Rust container.**
@@ -224,7 +224,7 @@ Bundled third-party code keeps its own licence:
 [ci-badge]: https://img.shields.io/github/actions/workflow/status/arumes31/rdockr/ci.yml?branch=main&style=flat-square&labelColor=black&label=CI
 [ci]: https://github.com/arumes31/rdockr/actions/workflows/ci.yml
 [license-badge]: https://img.shields.io/github/license/arumes31/rdockr?style=flat-square&labelColor=black
-[ghcr-badge]: https://img.shields.io/badge/ghcr.io-arumes31%2Frdockr-3b3a8f?style=flat-square&labelColor=black&logo=docker
+[ghcr-badge]: https://img.shields.io/badge/ghcr.io-arumes31%2Frdockr-1f6f43?style=flat-square&labelColor=black&logo=docker
 [ghcr]: https://github.com/arumes31/rdockr/pkgs/container/rdockr
 [stars-badge]: https://img.shields.io/github/stars/arumes31/rdockr?style=flat-square&labelColor=black
 [stars]: https://github.com/arumes31/rdockr/stargazers
