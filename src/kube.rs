@@ -229,9 +229,32 @@ pub async fn send(
     .map_err(|_| -> BoxError { format!("{path}: request timed out").into() })?
 }
 
+/// PEM bundle that direct remote agents must chain to; replaces pinning and `TLSSkipVerify`.
+pub fn agent_ca_file() -> Option<std::ffi::OsString> {
+    std::env::var_os("RDOCKR_KUBE_AGENT_CA_FILE").filter(|p| !p.is_empty())
+}
+
+/// Reads the operator's agent roots, fresh each time so the bundle can be rotated in place.
+pub fn agent_ca(path: Option<std::ffi::OsString>) -> Result<Option<Creds>, BoxError> {
+    let Some(path) = path else { return Ok(None) };
+    let ca =
+        std::fs::read(path).map_err(|e| format!("cannot read Kubernetes agent CA bundle: {e}"))?;
+    Ok(Some(Creds {
+        ca: Some(ca),
+        ..Default::default()
+    }))
+}
+
 /// Opens a (TLS) connection to the target; returns the stream, the host header value and the
 /// path prefix requests need on that target.
 pub async fn connect(t: &Target) -> Result<(Box<dyn Io>, String, String), BoxError> {
+    connect_with_agent_ca(t, agent_ca_file()).await
+}
+
+async fn connect_with_agent_ca(
+    t: &Target,
+    ca_file: Option<std::ffi::OsString>,
+) -> Result<(Box<dyn Io>, String, String), BoxError> {
     let (base, creds, pin, agent_insecure, base_prefix) = match t {
         Target::Local { base, creds } => (base, Some(creds), None, false, ""),
         Target::Agent {
@@ -249,6 +272,21 @@ pub async fn connect(t: &Target) -> Result<(Box<dyn Io>, String, String), BoxErr
     };
     let host = uri.host().ok_or("cluster URL has no host")?.to_string();
     let bare_host = host.trim_matches(['[', ']']).to_string();
+    let is_agent = matches!(t, Target::Agent { .. });
+    // Plain HTTP agents exist only behind the Edge tunnel, which listens on loopback.
+    if is_agent
+        && !tls
+        && !bare_host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|a| a.is_loopback())
+    {
+        return Err("unencrypted Kubernetes agents require a local Edge tunnel".into());
+    }
+    let agent_ca = if is_agent && tls {
+        agent_ca(ca_file)?
+    } else {
+        None
+    };
     let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
     let prefix = format!("{}{base_prefix}", uri.path().trim_end_matches('/'));
     let authority = format!("{host}:{port}");
@@ -257,7 +295,7 @@ pub async fn connect(t: &Target) -> Result<(Box<dyn Io>, String, String), BoxErr
         if !tls {
             return Ok::<Box<dyn Io>, BoxError>(Box::new(tcp));
         }
-        let connector = match creds {
+        let connector = match creds.or(agent_ca.as_ref()) {
             Some(c) => tls_connector_cached(c, None)?,
             None if agent_insecure => tls_connector_cached(
                 &Creds {
@@ -476,6 +514,9 @@ fn build_tls_connector(
         } else {
             load_system_roots(&mut roots)?;
         }
+        if roots.is_empty() {
+            return Err("no trusted Kubernetes CA certificates".into());
+        }
         builder.with_root_certificates(roots)
     };
     let config = match (&c.cert, &c.key) {
@@ -590,6 +631,71 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn agent_rejects_unreadable_ca_and_remote_http() {
+        let target = agent("127.0.0.1:1234", None, true);
+        let missing = Some("/nonexistent/ca.pem".into());
+        assert!(connect_with_agent_ca(&target, missing).await.is_err());
+        let http = Target::Agent {
+            base: "http://192.0.2.1:9001".into(),
+            user_token: None,
+            fingerprint: None,
+            insecure: true,
+        };
+        assert!(connect_with_agent_ca(&http, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn direct_agent_tls_checks_the_peer() {
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+        use std::{ffi::OsString, sync::Arc};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let other_cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let paths = (
+            std::env::temp_dir().join(format!("rdockr-test-{}.pem", uuid::Uuid::new_v4())),
+            std::env::temp_dir().join(format!("rdockr-test-{}.pem", uuid::Uuid::new_v4())),
+        );
+        std::fs::write(&paths.0, cert.cert.pem()).unwrap();
+        std::fs::write(&paths.1, other_cert.cert.pem()).unwrap();
+
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let peer = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let _ = acceptor.accept(stream).await;
+            }
+        });
+        let result = async {
+            let target = agent(&format!("127.0.0.1:{port}"), None, true);
+            let trusted = connect_with_agent_ca(&target, Some(OsString::from(&paths.0)))
+                .await
+                .is_ok();
+            let unrelated = connect_with_agent_ca(&target, Some(OsString::from(&paths.1)))
+                .await
+                .is_ok();
+            (trusted, unrelated)
+        };
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(5), result).await;
+        peer.abort();
+        let _ = std::fs::remove_file(paths.0);
+        let _ = std::fs::remove_file(paths.1);
+        assert_eq!(observed.unwrap(), (true, false));
+    }
+
     use super::*;
 
     #[test]

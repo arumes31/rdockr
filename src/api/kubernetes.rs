@@ -150,11 +150,14 @@ pub async fn agent_ping(url: &str) -> ApiResult<(String, String, String)> {
         let tcp = tokio::net::TcpStream::connect((bare.as_str(), port))
             .await
             .map_err(|e| fail(e.to_string()))?;
-        let conn = kube::tls_connector(&kube::Creds {
-            insecure: true,
-            ..Default::default()
-        })
-        .map_err(|e| fail(e.to_string()))?;
+        // With an operator CA the probe is verified too; otherwise the leaf is pinned on first use.
+        let creds = kube::agent_ca(kube::agent_ca_file())
+            .map_err(|e| fail(e.to_string()))?
+            .unwrap_or(kube::Creds {
+                insecure: true,
+                ..Default::default()
+            });
+        let conn = kube::tls_connector(&creds).map_err(|e| fail(e.to_string()))?;
         let sni = rustls::pki_types::ServerName::try_from(bare).map_err(|e| fail(e.to_string()))?;
         let tls = conn
             .connect(sni, tcp)
