@@ -63,12 +63,22 @@ pub fn new_endpoint(name: &str, kind: i64, url: &str) -> Value {
     })
 }
 
-fn public_endpoint(mut e: Value, c: &Claims) -> Value {
-    if !c.is_admin()
-        && let Some(object) = e.as_object_mut()
-    {
-        object.remove("EdgeID");
-        object.remove("EdgeKey");
+/// Strips Edge secrets, Azure keys, and server-side TLS file paths from non-admin responses.
+pub fn public(mut e: Value, is_admin: bool) -> Value {
+    if !is_admin {
+        if let Some(o) = e.as_object_mut() {
+            o.remove("EdgeID");
+            o.remove("EdgeKey");
+            o.remove("AgentFingerprint");
+        }
+        if let Some(az) = e["AzureCredentials"].as_object_mut() {
+            az.remove("AuthenticationKey");
+        }
+        if let Some(tls) = e["TLSConfig"].as_object_mut() {
+            for k in ["TLSCACert", "TLSCert", "TLSKey"] {
+                tls.remove(k);
+            }
+        }
     }
     e
 }
@@ -79,15 +89,19 @@ async fn list(
     State(s): State<AppState>,
     Extension(c): Extension<Claims>,
 ) -> ApiResult<impl axum::response::IntoResponse> {
-    let conn = s.db.lock().unwrap();
+    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+    let default_checkin = super::settings::load(&conn)?["EdgeAgentCheckinInterval"]
+        .as_i64()
+        .filter(|&i| i > 0)
+        .unwrap_or(5);
     let mut out = vec![];
     for mut e in db::list(&conn, BUCKET)? {
         if super::access::can_use_endpoint(&conn, &c, &e)? {
-            // The list fills an unset check-in interval with the global default (5 s); GET does not.
+            // The list fills an unset check-in interval with the global default; GET does not.
             if e["EdgeCheckinInterval"] == 0 {
-                e["EdgeCheckinInterval"] = 5.into();
+                e["EdgeCheckinInterval"] = default_checkin.into();
             }
-            out.push(public_endpoint(e, &c));
+            out.push(public(e, c.is_admin()));
         }
     }
     let n = out.len().to_string();
@@ -100,7 +114,7 @@ async fn list(
 /// The environment, if the caller may use it (403 otherwise).
 pub fn load_for(s: &AppState, c: &Claims, id: i64) -> ApiResult<Value> {
     let e = load(s, id)?;
-    if super::access::can_use_endpoint(&s.db.lock().unwrap(), c, &e)? {
+    if super::access::can_use_endpoint(&s.db.lock().unwrap_or_else(|e| e.into_inner()), c, &e)? {
         Ok(e)
     } else {
         Err(err(
@@ -116,7 +130,7 @@ async fn get_one(
     Extension(c): Extension<Claims>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    load_for(&s, &c, id).map(|e| Json(public_endpoint(e, &c)))
+    load_for(&s, &c, id).map(|e| Json(public(e, c.is_admin())))
 }
 
 /// Takes multipart form data. EndpointCreationType 1 = Docker API: a local
@@ -146,8 +160,9 @@ async fn create(
     }
     let mut url = text("URL");
     let mut agent_version = String::new();
+    let mut agent_fp = String::new();
     if kind == "2" {
-        (url, agent_version) = super::kubernetes::agent_ping(&url).await?;
+        (url, agent_version, agent_fp) = super::kubernetes::agent_ping(&url).await?;
     }
     let mut tls = false;
     let mut files = vec![];
@@ -199,9 +214,13 @@ async fn create(
             return Ok(Json(e));
         }
         "2" => {
+            let skip = flag("TLSSkipVerify");
             let mut e = new_endpoint(name, super::kubernetes::AGENT_KUBE, &url);
-            e["TLSConfig"] = json!({"TLS": true, "TLSSkipVerify": true});
+            e["TLSConfig"] = json!({"TLS": true, "TLSSkipVerify": skip});
             e["Agent"] = json!({ "Version": agent_version });
+            if !agent_fp.is_empty() {
+                e["AgentFingerprint"] = agent_fp.into();
+            }
             db::insert(&conn, BUCKET, &mut e)?;
             return Ok(Json(e));
         }
@@ -217,17 +236,36 @@ async fn create(
     }
     e["TLSConfig"] = json!({"TLS": tls, "TLSSkipVerify": tls && flag("TLSSkipVerify")});
     let id = db::insert(&conn, BUCKET, &mut e)?;
+    drop(conn);
     if !files.is_empty() {
         let dir = tls_dir(id);
-        std::fs::create_dir_all(&dir).map_err(super::internal)?;
-        for (field, key, file) in files {
-            let path = dir.join(file);
-            std::fs::write(&path, &f[field]).map_err(super::internal)?;
-            e["TLSConfig"][key] = path.to_string_lossy().into();
+        let write_res: std::io::Result<()> = (|| {
+            std::fs::create_dir_all(&dir)?;
+            for (field, key, file) in files {
+                let path = dir.join(file);
+                let data = &f[field];
+                if file == "key.pem" {
+                    let s = String::from_utf8_lossy(data);
+                    crate::tunnel::write_private(&path, &s)?;
+                } else {
+                    std::fs::write(&path, data)?;
+                }
+                e["TLSConfig"][key] = path.to_string_lossy().into();
+            }
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = db::delete(&s.db.lock().unwrap_or_else(|e| e.into_inner()), BUCKET, id);
+            return Err(super::internal(err));
         }
-        db::put(&conn, BUCKET, id, &e)?;
+        db::put(
+            &s.db.lock().unwrap_or_else(|e| e.into_inner()),
+            BUCKET,
+            id,
+            &e,
+        )?;
     }
-    drop(conn);
     // Answer without `Snapshots`, then take the first snapshot.
     tokio::spawn(async move {
         let _ = super::swarm::snapshot_endpoint(&s, id).await;
@@ -248,26 +286,57 @@ async fn update(
     Json(u): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     require_admin(&c)?;
-    let conn = s.db.lock().unwrap();
+    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
     let mut e = db::get(&conn, BUCKET, id)?.ok_or_else(|| endpoint_not_found(id))?;
-    for k in [
-        "Name",
-        "PublicURL",
-        "GroupID",
-        "TagIDs",
-        "UserAccessPolicies",
-        "TeamAccessPolicies",
-        "UserTrusted",
-    ] {
-        if let Some(v) = u.get(k) {
-            // The update payload spells some fields differently from the stored object.
-            let stored = match k {
-                "GroupID" => "GroupId",
-                "TagIDs" => "TagIds",
-                k => k,
-            };
-            e[stored] = v.clone();
+    if let Some(v) = u.get("Name") {
+        let name = v
+            .as_str()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| bad_request("Invalid environment name"))?;
+        if db::list(&conn, BUCKET)?
+            .iter()
+            .any(|o| o["Name"] == name && o["Id"] != id)
+        {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "Name is not unique",
+                "Name is not unique",
+            ));
         }
+        e["Name"] = name.into();
+    }
+    if let Some(v) = u.get("PublicURL") {
+        if !v.is_string() {
+            return Err(bad_request("Invalid PublicURL"));
+        }
+        e["PublicURL"] = v.clone();
+    }
+    if let Some(v) = u.get("GroupID") {
+        if !v.is_i64() {
+            return Err(bad_request("Invalid GroupID"));
+        }
+        e["GroupId"] = v.clone();
+    }
+    if let Some(v) = u.get("TagIDs") {
+        if !v.as_array().is_some_and(|a| a.iter().all(Value::is_i64)) {
+            return Err(bad_request("Invalid TagIDs"));
+        }
+        e["TagIds"] = v.clone();
+    }
+    for k in ["UserAccessPolicies", "TeamAccessPolicies"] {
+        if let Some(v) = u.get(k) {
+            if !v.is_object() {
+                return Err(bad_request(&format!("Invalid {k}")));
+            }
+            e[k] = v.clone();
+        }
+    }
+    if let Some(v) = u.get("UserTrusted") {
+        if !v.is_boolean() {
+            return Err(bad_request("Invalid UserTrusted"));
+        }
+        e["UserTrusted"] = v.clone();
     }
     db::put(&conn, BUCKET, id, &e)?;
     drop(conn);

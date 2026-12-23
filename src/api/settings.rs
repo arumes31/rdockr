@@ -56,15 +56,15 @@ pub fn required_password_length(c: &db::Db) -> rusqlite::Result<usize> {
         .unwrap_or(12) as usize)
 }
 
-/// JWT and cookie lifetime from `UserSessionTimeout`.
-pub fn session_secs(c: &db::Db) -> rusqlite::Result<u64> {
-    Ok(load(c)?["UserSessionTimeout"]
+pub fn session_secs_from(st: &Value) -> u64 {
+    st["UserSessionTimeout"]
         .as_str()
         .and_then(parse_duration)
-        .unwrap_or(8 * 3600))
+        .unwrap_or(8 * 3600)
+        .clamp(1, 365 * 86400)
 }
 
-/// A duration made of whole h/m/s parts ("8h", "1h30m"); `None` if invalid or zero.
+/// A duration made of whole d/h/m/s parts ("7d", "8h", "1h30m"); `None` if invalid or zero.
 pub fn parse_duration(s: &str) -> Option<u64> {
     let (mut total, mut num) = (0u64, String::new());
     for ch in s.chars() {
@@ -73,6 +73,7 @@ pub fn parse_duration(s: &str) -> Option<u64> {
             continue;
         }
         let unit = match ch {
+            'd' => 86400,
             'h' => 3600,
             'm' => 60,
             's' => 1,
@@ -84,7 +85,7 @@ pub fn parse_duration(s: &str) -> Option<u64> {
     (num.is_empty() && total > 0).then_some(total)
 }
 
-/// Settings as the API returns them: never with LDAP/OAuth secrets.
+/// Settings as the API returns them: never with LDAP/OAuth/agent secrets.
 pub fn redact(mut s: Value) -> Value {
     if let Some(o) = s["LDAPSettings"].as_object_mut() {
         o.remove("Password");
@@ -92,6 +93,9 @@ pub fn redact(mut s: Value) -> Value {
     if let Some(o) = s["OAuthSettings"].as_object_mut() {
         o.remove("ClientSecret");
         o.insert("KubeSecretKey".into(), Value::Null);
+    }
+    if let Some(o) = s.as_object_mut() {
+        o.remove("AgentSecret");
     }
     s
 }
@@ -140,17 +144,46 @@ async fn update(
         }
         cur[k] = v.clone();
     }
-    // The initial admin (id 1) always logs in internally, so LDAP/OAuth cannot lock everyone out.
+    // Local-password administrators always log in internally, so LDAP/OAuth cannot lock everyone out.
     if !cur["AuthenticationMethod"]
         .as_i64()
         .is_some_and(|m| (1..=3).contains(&m))
     {
         return Err(bad_request("Invalid authentication method"));
     }
-    // An empty or missing secret keeps the stored one (the API never returns it).
-    for (k, secret) in [
-        ("LDAPSettings", "Password"),
-        ("OAuthSettings", "ClientSecret"),
+    // Allowlist known LDAP/OAuth keys; an empty/missing secret keeps the stored one ONLY when
+    // the destination server/reader/TLS settings did not change or downgrade.
+    const LDAP_KEYS: &[&str] = &[
+        "AnonymousMode",
+        "ReaderDN",
+        "Password",
+        "URL",
+        "TLSConfig",
+        "StartTLS",
+        "SearchSettings",
+        "GroupSearchSettings",
+        "AutoCreateUsers",
+    ];
+    const OAUTH_KEYS: &[&str] = &[
+        "ClientID",
+        "ClientSecret",
+        "AccessTokenURI",
+        "AuthorizationURI",
+        "ResourceURI",
+        "RedirectURI",
+        "UserIdentifier",
+        "Scopes",
+        "OAuthAutoCreateUsers",
+        "DefaultTeamID",
+        "SSO",
+        "LogoutURI",
+        "AuthStyle",
+    ];
+    let prev_ldap = cur["LDAPSettings"].clone();
+    let prev_oauth = cur["OAuthSettings"].clone();
+    for (k, secret, allowed) in [
+        ("LDAPSettings", "Password", LDAP_KEYS),
+        ("OAuthSettings", "ClientSecret", OAUTH_KEYS),
     ] {
         let Some(v) = p.get(k).filter(|v| !v.is_null()) else {
             continue;
@@ -159,21 +192,59 @@ async fn update(
             return Err(bad_request(&format!("Invalid {k}")));
         };
         for (f, fv) in obj {
-            if f == "KubeSecretKey" || (f == secret && fv.as_str().is_none_or(str::is_empty)) {
+            if !allowed.contains(&f.as_str()) {
+                continue;
+            }
+            if f == secret && fv.as_str().is_none_or(str::is_empty) {
                 continue;
             }
             cur[k][f] = fv.clone();
         }
     }
-    if cur["UserSessionTimeout"]
+    let supplied_ldap_pw = p["LDAPSettings"]["Password"]
         .as_str()
-        .and_then(parse_duration)
-        .is_none()
+        .is_some_and(|s| !s.is_empty());
+    if !supplied_ldap_pw {
+        let downgraded = (prev_ldap["TLSConfig"]["TLS"] == true
+            && cur["LDAPSettings"]["TLSConfig"]["TLS"] != true)
+            || (prev_ldap["StartTLS"] == true && cur["LDAPSettings"]["StartTLS"] != true);
+        if cur["LDAPSettings"]["URL"] != prev_ldap["URL"]
+            || cur["LDAPSettings"]["ReaderDN"] != prev_ldap["ReaderDN"]
+            || downgraded
+        {
+            cur["LDAPSettings"]["Password"] = "".into();
+        }
+    }
+    let supplied_oauth_secret = p["OAuthSettings"]["ClientSecret"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty());
+    if !supplied_oauth_secret
+        && cur["OAuthSettings"]["AccessTokenURI"] != prev_oauth["AccessTokenURI"]
     {
+        cur["OAuthSettings"]["ClientSecret"] = "".into();
+    }
+    let sess = cur["UserSessionTimeout"].as_str().and_then(parse_duration);
+    if !sess.is_some_and(|s| (1..=365 * 86400).contains(&s)) {
         return Err(bad_request("Invalid user session timeout"));
     }
+    let kc_exp = cur["KubeconfigExpiry"].as_str().unwrap_or("");
+    if kc_exp != "0" && parse_duration(kc_exp).is_none() {
+        return Err(bad_request("Invalid kubeconfig expiry"));
+    }
+    let checkin = cur["EdgeAgentCheckinInterval"].as_i64();
+    if !checkin.is_some_and(|i| (1..=300).contains(&i)) {
+        return Err(bad_request("Invalid edge agent check-in interval"));
+    }
+    let tpl_url = cur["TemplatesURL"].as_str().unwrap_or("");
+    if !tpl_url.is_empty()
+        && reqwest::Url::parse(tpl_url)
+            .ok()
+            .is_none_or(|u| !matches!(u.scheme(), "http" | "https"))
+    {
+        return Err(bad_request("TemplatesURL must use http:// or https://"));
+    }
     let len = cur["InternalAuthSettings"]["RequiredPasswordLength"].as_u64();
-    if !len.is_some_and(|l| (1..=128).contains(&l)) {
+    if !len.is_some_and(|l| (1..=72).contains(&l)) {
         return Err(bad_request("Invalid required password length"));
     }
     cur["InternalAuthSettings"] = json!({ "RequiredPasswordLength": len });
@@ -189,6 +260,7 @@ mod tests {
 
     #[test]
     fn durations_and_redaction() {
+        assert_eq!(parse_duration("7d"), Some(7 * 86400));
         assert_eq!(parse_duration("8h"), Some(8 * 3600));
         assert_eq!(parse_duration("1h30m"), Some(5400));
         for bad in ["", "0s", "8", "8x", "h", "-1h"] {
@@ -198,6 +270,7 @@ mod tests {
         s["LDAPSettings"]["Password"] = "ldap-secret".into();
         s["OAuthSettings"]["ClientSecret"] = "oauth-secret".into();
         s["OAuthSettings"]["KubeSecretKey"] = "a2V5".into();
+        s["AgentSecret"] = "agent-secret".into();
         let out = redact(s).to_string();
         assert!(!out.contains("secret") && !out.contains("a2V5"), "{out}");
     }
@@ -211,7 +284,13 @@ mod tests {
         assert_eq!(s["InternalAuthSettings"]["RequiredPasswordLength"], 12);
         for bad in [
             json!({"UserSessionTimeout": "bogus"}),
+            json!({"UserSessionTimeout": "99999999999999s"}),
+            json!({"KubeconfigExpiry": "bogus"}),
+            json!({"EdgeAgentCheckinInterval": 0}),
+            json!({"EdgeAgentCheckinInterval": 999}),
+            json!({"TemplatesURL": "file:///etc/passwd"}),
             json!({"InternalAuthSettings": {"RequiredPasswordLength": 0}}),
+            json!({"InternalAuthSettings": {"RequiredPasswordLength": 73}}),
             json!({"AuthenticationMethod": 4}),
             json!({"LDAPSettings": "x"}),
             json!({"LogoURL": 5}),
@@ -259,15 +338,26 @@ mod tests {
         let (st, s) = call(&app, "PUT", "/api/settings", Some(&jwt), ldap).await;
         assert_eq!(st, StatusCode::OK);
         assert!(!s.to_string().contains("-pw"), "{s}");
-        let again = json!({"LDAPSettings": {"URL": "ldap2:389", "Password": ""}, "OAuthSettings": {"ClientID": "cid2"}});
-        let (_, s) = call(&app, "PUT", "/api/settings", Some(&jwt), again).await;
+        let same = json!({"LDAPSettings": {"URL": "ldap:389", "Password": ""}, "OAuthSettings": {"ClientID": "cid2"}});
+        call(&app, "PUT", "/api/settings", Some(&jwt), same).await;
+        let stored = load(&st0.db.lock().unwrap()).unwrap();
+        assert_eq!(stored["LDAPSettings"]["Password"], "ldap-pw");
+        assert_eq!(stored["OAuthSettings"]["ClientSecret"], "oauth-pw");
+        let changed = json!({"LDAPSettings": {"URL": "ldap2:389", "Password": ""}, "OAuthSettings": {"AccessTokenURI": "https://other.example/token"}});
+        let (_, s) = call(&app, "PUT", "/api/settings", Some(&jwt), changed).await;
         assert_eq!(
             (&s["LDAPSettings"]["URL"], &s["LDAPSettings"]["ReaderDN"]),
             (&json!("ldap2:389"), &json!("cn=r"))
         );
         let stored = load(&st0.db.lock().unwrap()).unwrap();
-        assert_eq!(stored["LDAPSettings"]["Password"], "ldap-pw");
-        assert_eq!(stored["OAuthSettings"]["ClientSecret"], "oauth-pw");
+        assert_eq!(
+            stored["LDAPSettings"]["Password"], "",
+            "changing LDAP URL clears stored password"
+        );
+        assert_eq!(
+            stored["OAuthSettings"]["ClientSecret"], "",
+            "changing OAuth token URI clears stored secret"
+        );
         call(
             &app,
             "PUT",

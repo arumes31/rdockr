@@ -60,8 +60,17 @@ pub async fn send(
                 ));
             }
         };
-        for (k, v) in crate::tunnel::agent_headers() {
-            req.headers_mut().insert(k, v.parse().unwrap());
+        let h = req.headers_mut();
+        for k in h
+            .keys()
+            .filter(|k| k.as_str().starts_with("x-rdockragent-"))
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            h.remove(k);
+        }
+        for (k, v) in crate::agentsign::legacy_headers() {
+            h.insert(k, v.parse().unwrap());
         }
         let url = format!("tcp://{addr}");
         return crate::docker::forward_tcp(&url, &serde_json::Value::Null, target, req).await;

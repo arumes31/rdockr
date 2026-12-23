@@ -1,23 +1,34 @@
 use axum::{
     body::Body,
-    http::{Request, Response, StatusCode},
+    http::{HeaderMap, Request, Response, StatusCode},
 };
 use hyper_util::rt::TokioIo;
+use std::time::Duration;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_UPGRADE_ERR_BODY: usize = 64 * 1024;
+
+fn proxy_error(e: BoxError) -> Response<Body> {
+    let body = serde_json::json!({
+        "message": "Unable to connect to Docker engine",
+        "details": e.to_string(),
+    })
+    .to_string();
+    Response::builder()
+        .status(StatusCode::BAD_GATEWAY)
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap()
+}
 
 /// Forwards one request to the Docker engine on a Unix socket and streams the answer back.
 /// `path_and_query` is the Docker API path, e.g. `/containers/json?all=1`.
 pub async fn forward(socket: &str, path_and_query: &str, req: Request<Body>) -> Response<Body> {
     try_forward(socket, path_and_query, req)
         .await
-        .unwrap_or_else(|e| {
-            let body = serde_json::json!({ "message": format!("docker proxy: {e}") }).to_string();
-            Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .body(Body::from(body))
-                .unwrap()
-        })
+        .unwrap_or_else(proxy_error)
 }
 
 async fn try_forward(
@@ -25,8 +36,16 @@ async fn try_forward(
     path_and_query: &str,
     mut req: Request<Body>,
 ) -> Result<Response<Body>, BoxError> {
-    let stream = tokio::net::UnixStream::connect(socket).await?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    let (mut sender, conn) = tokio::time::timeout(CONNECT_TIMEOUT, async {
+        let stream = tokio::net::UnixStream::connect(socket)
+            .await
+            .map_err(|e| Box::new(e) as BoxError)?;
+        hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|e| Box::new(e) as BoxError)
+    })
+    .await
+    .map_err(|_| -> BoxError { "timed out connecting to Docker socket".into() })??;
     tokio::spawn(conn);
     *req.uri_mut() = path_and_query.parse()?;
     let h = req.headers_mut();
@@ -49,12 +68,9 @@ pub async fn hijack(
     path: &str,
     body: String,
 ) -> Result<Hijacked, BoxError> {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        open_hijack(endpoint, path, body),
-    )
-    .await
-    .map_err(|_| "timed out connecting to the engine")?
+    tokio::time::timeout(Duration::from_secs(30), open_hijack(endpoint, path, body))
+        .await
+        .map_err(|_| "timed out connecting to the engine")?
 }
 
 async fn open_hijack(
@@ -70,7 +86,7 @@ async fn open_hijack(
         .strip_prefix("tcp://")
         .ok_or("unsupported environment URL")?;
     let tls = &endpoint["TLSConfig"];
-    let (addr, host) = engine_addr(addr, tls["TLS"] == true)?;
+    let (addr, host) = engine_addr(addr.trim_end_matches('/'), tls["TLS"] == true)?;
     let tcp = tokio::net::TcpStream::connect(addr.as_str()).await?;
     if tls["TLS"] != true {
         return upgrade(tcp, path, body).await;
@@ -136,9 +152,7 @@ where
     let res = sender.send_request(req).await?;
     if res.status() != StatusCode::SWITCHING_PROTOCOLS {
         let status = res.status();
-        let b = http_body_util::BodyExt::collect(res.into_body())
-            .await?
-            .to_bytes();
+        let b = axum::body::to_bytes(Body::new(res.into_body()), MAX_UPGRADE_ERR_BODY).await?;
         return Err(format!("engine answered {status}: {}", String::from_utf8_lossy(&b)).into());
     }
     Ok(TokioIo::new(hyper::upgrade::on(res).await?))
@@ -154,24 +168,21 @@ pub async fn forward_tcp(
 ) -> Response<Body> {
     try_forward_tcp(url, tls, path_and_query, req)
         .await
-        .unwrap_or_else(|e| {
-            let body = serde_json::json!({ "message": format!("docker proxy: {e}") }).to_string();
-            Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .body(Body::from(body))
-                .unwrap()
-        })
+        .unwrap_or_else(proxy_error)
 }
 
 /// The HTTP(S) client for a remote engine, built from the environment's TLS settings.
 pub fn tcp_client(tls: &serde_json::Value) -> Result<reqwest::Client, BoxError> {
     // Long pulls and log streams must not be cut, so no overall timeout.
-    let mut b = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10));
+    let mut b = reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none());
     if tls["TLS"] == true {
         if tls["TLSSkipVerify"] == true {
             b = b.danger_accept_invalid_certs(true);
         } else if let Some(ca) = tls["TLSCACert"].as_str().filter(|p| !p.is_empty()) {
-            b = b.add_root_certificate(reqwest::Certificate::from_pem(&std::fs::read(ca)?)?);
+            let certs = reqwest::Certificate::from_pem_bundle(&std::fs::read(ca)?)?;
+            b = b.tls_certs_only(certs);
         }
         if let (Some(c), Some(k)) = (tls["TLSCert"].as_str(), tls["TLSKey"].as_str())
             && !c.is_empty()
@@ -188,8 +199,36 @@ pub fn tcp_client(tls: &serde_json::Value) -> Result<reqwest::Client, BoxError> 
 
 /// `tcp://host:port` as an http(s) base URL.
 pub fn tcp_base(url: &str, tls: bool) -> String {
-    let host = url.strip_prefix("tcp://").unwrap_or(url);
+    let host = url
+        .strip_prefix("tcp://")
+        .unwrap_or(url)
+        .trim_end_matches('/');
     format!("{}://{host}", if tls { "https" } else { "http" })
+}
+
+fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    let conn_extra: Vec<String> = headers
+        .get_all("connection")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for h in [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(h);
+    }
+    for h in conn_extra {
+        headers.remove(h.as_str());
+    }
 }
 
 async fn try_forward_tcp(
@@ -202,24 +241,20 @@ async fn try_forward_tcp(
     let client = tcp_client(tls)?;
     let (parts, body) = req.into_parts();
     let mut headers = parts.headers;
-    for h in [
-        "host",
-        "connection",
-        "authorization",
-        "cookie",
-        "content-length",
-    ] {
+    strip_hop_by_hop(&mut headers);
+    for h in ["host", "authorization", "cookie", "content-length"] {
         headers.remove(h);
     }
     let target = format!("{}{path_and_query}", tcp_base(url, tls["TLS"] == true));
-    let res = client
-        .request(parts.method, target)
-        .headers(headers)
-        .body(reqwest::Body::wrap_stream(body.into_data_stream()))
-        .send()
-        .await?;
+    let mut rb = client.request(parts.method, target).headers(headers);
+    if axum::body::HttpBody::size_hint(&body).exact() != Some(0) {
+        rb = rb.body(reqwest::Body::wrap_stream(body.into_data_stream()));
+    }
+    let res = rb.send().await?;
+    let mut res_headers = res.headers().clone();
+    strip_hop_by_hop(&mut res_headers);
     let mut out = Response::builder().status(res.status());
-    for (k, v) in res.headers() {
+    for (k, v) in &res_headers {
         out = out.header(k, v);
     }
     Ok(out.body(Body::from_stream(res.bytes_stream()))?)
@@ -273,7 +308,7 @@ mod tests {
             .body(Body::from("hello"))
             .unwrap();
         let res = super::forward_tcp(
-            &format!("tcp://{addr}"),
+            &format!("tcp://{addr}/"),
             &serde_json::json!({}),
             "/v1/echo",
             req,
@@ -284,6 +319,57 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&b[..], b"hello|auth=false");
+    }
+
+    #[tokio::test]
+    async fn forward_tcp_does_not_follow_redirects() {
+        use axum::{
+            Router,
+            http::{StatusCode, header},
+            routing::get,
+        };
+        let redir = Router::new().route(
+            "/redir",
+            get(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "http://127.0.0.1:1/")],
+                )
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, redir).await.unwrap() });
+        let res = super::forward_tcp(
+            &format!("tcp://{addr}"),
+            &serde_json::json!({}),
+            "/redir",
+            Request::get("/x").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::FOUND);
+    }
+
+    #[tokio::test]
+    async fn forward_error_matches_api_contract() {
+        let res = super::forward(
+            "/nonexistent-rdockr-socket-test.sock",
+            "/_ping",
+            Request::get("/_ping").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(res.status(), axum::http::StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            res.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let b: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert!(b["message"].is_string());
+        assert!(b["details"].is_string());
     }
 
     /// Needs network and `git`: `cargo test -- --ignored`.
@@ -302,7 +388,7 @@ mod tests {
     #[test]
     fn tcp_base_url() {
         assert_eq!(
-            super::tcp_base("tcp://10.0.0.1:2376", true),
+            super::tcp_base("tcp://10.0.0.1:2376/", true),
             "https://10.0.0.1:2376"
         );
         assert_eq!(super::tcp_base("tcp://h:2375", false), "http://h:2375");

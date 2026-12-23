@@ -20,7 +20,7 @@ export async function api(method, url, body, opts = {}) {
     const text = await res.text();
     let msg = text || res.statusText;
     try { const j = JSON.parse(text); msg = j.details && j.details !== j.message ? `${j.message}: ${j.details}` : (j.message || msg); } catch { /* not JSON (ServeDir 404, proxy text) */ }
-    if (res.status === 401 && !url.startsWith('/api/auth')) onUnauthorized();
+    if (res.status === 401 && !url.startsWith('/api/auth') && !url.startsWith('/api/users/admin/init')) onUnauthorized();
     throw new ApiError(res.status, msg.slice(0, 300));
   }
   if (opts.raw) return res;

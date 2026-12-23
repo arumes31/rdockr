@@ -18,6 +18,8 @@ Elements are authored in their final state and animate in from hidden, so
 `prefers-reduced-motion` shows the finished frame. Only `opacity`, `transform` and
 `stroke-dashoffset` are animated. `svgo.config.mjs` keeps the `<style>` blocks intact. Each file must stay under 1 MB.
 
+The banner embeds `ui/logo.svg`; `ui/favicon.svg` is the same creature's head for small sizes.
+
 ## 2. Demo, screenshots, social preview
 
 ```sh

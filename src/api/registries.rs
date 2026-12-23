@@ -116,14 +116,21 @@ async fn create(
     Ok(Json(public(r)))
 }
 
-/// Copies the editable fields; an absent or empty password keeps the stored one.
+/// Copies the editable fields; trims `Name` and clears stored `Password` if `URL` changes
+/// without supplying a new password.
 fn apply(r: &mut Value, p: &Value) {
+    let prev_url = r["URL"].clone();
+    let supplied_pw = p["Password"].as_str().is_some_and(|s| !s.is_empty());
     for k in EDITABLE {
         match p.get(k) {
             Some(Value::String(v)) if k == "Password" && v.is_empty() => {}
+            Some(Value::String(v)) if k == "Name" => r[k] = v.trim().into(),
             Some(v) if !v.is_null() => r[k] = v.clone(),
             _ => {}
         }
+    }
+    if !supplied_pw && r["URL"] != prev_url {
+        r["Password"] = "".into();
     }
     if r["Authentication"] != true {
         r["Username"] = "".into();
@@ -138,13 +145,25 @@ async fn update(
     Json(p): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     require_admin(&c)?;
-    let conn = s.db.lock().unwrap();
+    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = db::get(&conn, BUCKET, id)?.ok_or_else(registry_not_found)?;
     apply(&mut r, &p);
-    if r["Name"].as_str().unwrap_or("").trim().is_empty() {
+    let name = r["Name"].as_str().unwrap_or("").trim().to_string();
+    if name.is_empty() {
         return Err(bad_request("Invalid registry name"));
     }
-    check_unique(&conn, r["Name"].as_str().unwrap_or(""), id)?;
+    if r["URL"].as_str().unwrap_or("").trim().is_empty() {
+        return Err(bad_request("Invalid registry URL"));
+    }
+    if r["Authentication"] == true
+        && (r["Username"].as_str().unwrap_or("").is_empty()
+            || r["Password"].as_str().unwrap_or("").is_empty())
+    {
+        return Err(bad_request(
+            "invalid credentials. Username and password must be specified when authentication is enabled",
+        ));
+    }
+    check_unique(&conn, &name, id)?;
     db::put(&conn, BUCKET, id, &r)?;
     Ok(Json(public(r)))
 }
@@ -174,16 +193,7 @@ pub fn decorate_auth(
     path: &str,
     h: &mut HeaderMap,
 ) -> ApiResult<()> {
-    let path = path.trim_start_matches('/');
-    // The frontend may prefix a Docker API version (`v1.41/images/create`).
-    let path = match path.split_once('/') {
-        Some((v, rest))
-            if v.starts_with('v') && v[1..].starts_with(|c: char| c.is_ascii_digit()) =>
-        {
-            rest
-        }
-        _ => path,
-    };
+    let path = super::docker_access::strip_api_version(path);
     if !(path == "images/create" || (method == "POST" && path.ends_with("/push"))) {
         return Ok(());
     }
@@ -192,7 +202,9 @@ pub fn decorate_auth(
     };
     let decoded = general_purpose::STANDARD
         .decode(orig.as_bytes())
+        .or_else(|_| general_purpose::STANDARD_NO_PAD.decode(orig.as_bytes()))
         .or_else(|_| general_purpose::URL_SAFE.decode(orig.as_bytes()))
+        .or_else(|_| general_purpose::URL_SAFE_NO_PAD.decode(orig.as_bytes()))
         .map_err(|e| bad_request(&format!("Invalid X-Registry-Auth header: {e}")))?;
     let v: Value = serde_json::from_slice(&decoded)
         .map_err(|e| bad_request(&format!("Invalid X-Registry-Auth header: {e}")))?;

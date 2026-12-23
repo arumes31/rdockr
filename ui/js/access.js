@@ -45,18 +45,20 @@ export async function accessSection(rc, resourceId, type, onSaved) {
   const up = picker('Users', userItems(users), (rc?.UserAccesses || []).map((a) => a.UserId));
   const tp = picker('Teams', teamItems(teams), (rc?.TeamAccesses || []).map((a) => a.TeamId));
   const restricted = h('div', { class: 'restricted', hidden: mode !== 'restricted' }, up.el, tp.el);
+  const submit = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Save access');
   const form = h('form', { onchange: () => { restricted.hidden = form.querySelector(`input[name=${name}]:checked`).value !== 'restricted'; }, onsubmit: async (e) => {
     e.preventDefault();
+    submit.disabled = true;
     const m = form.querySelector(`input[name=${name}]:checked`).value;
     const body = { Public: m === 'public', AdministratorsOnly: m === 'admins', Users: m === 'admins' ? [] : up.value(), Teams: m === 'admins' ? [] : tp.value() };
     try {
       const saved = own ? await put(`/api/resource_controls/${rc.Id}`, body) : await post('/api/resource_controls', { ...body, ResourceID: resourceId, Type: type });
       toast('Access control saved');
       onSaved?.(saved);
-    } catch (err) { toast(err.message, 'err'); }
+    } catch (err) { toast(err.message, 'err'); submit.disabled = false; }
   } },
   h('div', {}, radio('public', 'Public'), radio('admins', 'Administrators only'), radio('restricted', 'Restricted to users / teams')),
-  restricted, h('div', { class: 'actions' }, h('button', { type: 'submit', class: 'btn btn-primary' }, 'Save access')));
+  restricted, h('div', { class: 'actions' }, submit));
   box.append(h('p', {}, 'Current: ', describe(rc)), form);
   return box;
 }
@@ -77,41 +79,55 @@ export async function policyModal(kindUrl, obj, onSaved) {
   const tp = picker('Teams', teamItems(teams), Object.keys(tps).map(Number));
   // Keep an existing policy's role; new ones get RoleId 0.
   const map = (ids, old) => Object.fromEntries(ids.map((id) => [String(id), old[id] || { RoleId: 0 }]));
+  const saveBtn = h('button', { type: 'submit', class: 'btn btn-primary', form: 'polf' }, 'Save');
   const m = modal(`Access to ${obj.Name}`, h('form', { id: 'polf', onsubmit: async (e) => {
     e.preventDefault();
+    saveBtn.disabled = true;
     try {
       await put(`${kindUrl}/${obj.Id}`, { UserAccessPolicies: map(up.value(), ups), TeamAccessPolicies: map(tp.value(), tps) });
       m.close(); toast('Access saved'); onSaved?.();
-    } catch (err) { toast(err.message, 'err'); }
+    } catch (err) { toast(err.message, 'err'); saveBtn.disabled = false; }
   } }, h('p', { class: 'muted' }, 'Administrators always have access. Standard users need a grant, directly or through a team.'), up.el, tp.el),
-  [h('button', { type: 'submit', class: 'btn btn-primary', form: 'polf' }, 'Save')]);
+  [saveBtn]);
 }
 
 const ROLE = { 1: 'Leader', 2: 'Member' };
 
 /** Team page: name and memberships (add, change role, remove). */
 export async function teamDetail(el, { id }) {
-  const [team, members, users] = await Promise.all([get(`/api/teams/${id}`), get(`/api/teams/${id}/memberships`), get('/api/users').catch(() => [])]);
+  const enc = encodeURIComponent(id);
+  const [team, members, users] = await Promise.all([get(`/api/teams/${enc}`), get(`/api/teams/${enc}/memberships`), get('/api/users').catch(() => [])]);
   const uname = (uid) => users.find((u) => u.Id === uid)?.Username || `#${uid}`;
-  const reload = () => { location.hash = `#/teams/${id}?r=${Date.now()}`; };
+  const reload = async () => {
+    el.replaceChildren();
+    await teamDetail(el, { id });
+  };
   const roleSel = (v) => h('select', { 'aria-label': 'Role' }, Object.entries(ROLE).map(([k, l]) => h('option', { value: k, selected: Number(k) === v }, l)));
   const rows = members.map((m) => {
     const sel = roleSel(m.Role);
-    sel.onchange = () => put(`/api/team_memberships/${m.Id}`, { UserID: m.UserID, TeamID: m.TeamID, Role: Number(sel.value) }).then(() => toast('Role changed'), (e) => toast(e.message, 'err'));
+    sel.onchange = () => {
+      const next = Number(sel.value);
+      put(`/api/team_memberships/${m.Id}`, { UserID: m.UserID, TeamID: m.TeamID, Role: next }).then(
+        () => { m.Role = next; toast('Role changed'); },
+        (e) => { sel.value = String(m.Role); toast(e.message, 'err'); },
+      );
+    };
     return h('tr', {}, h('td', {}, h('strong', {}, uname(m.UserID))), h('td', {}, sel),
       h('td', {}, iconBtn('trash', `Remove ${uname(m.UserID)} from the team`, () => del(`/api/team_memberships/${m.Id}`).then(reload, (e) => toast(e.message, 'err')))));
   });
   const free = users.filter((u) => !members.some((m) => m.UserID === u.Id));
   const who = h('select', { 'aria-label': 'User' }, free.map((u) => h('option', { value: u.Id }, u.Username)));
   const role = roleSel(2);
+  const addBtn = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Add member');
   el.append(h('h1', {}, `Team ${team.Name}`),
     h('section', { class: 'widget' }, h('h2', {}, 'Members'),
       members.length ? h('table', { class: 'grid' }, h('thead', {}, h('tr', {}, h('th', {}, 'User'), h('th', {}, 'Role'), h('th', {}, ''))), h('tbody', {}, rows))
         : h('p', { class: 'muted' }, 'No members yet.'),
       free.length ? h('form', { class: 'toolbar', onsubmit: async (e) => {
         e.preventDefault();
-        try { await post('/api/team_memberships', { UserID: Number(who.value), TeamID: Number(id), Role: Number(role.value) }); reload(); } catch (err) { toast(err.message, 'err'); }
-      } }, field('User', who), field('Role', role), h('button', { type: 'submit', class: 'btn btn-primary' }, 'Add member')) : null));
+        addBtn.disabled = true;
+        try { await post('/api/team_memberships', { UserID: Number(who.value), TeamID: Number(id), Role: Number(role.value) }); await reload(); } catch (err) { toast(err.message, 'err'); addBtn.disabled = false; }
+      } }, field('User', who), field('Role', role), addBtn) : null));
 }
 
 

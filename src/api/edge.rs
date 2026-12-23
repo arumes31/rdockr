@@ -70,7 +70,7 @@ async fn rotate_credential(
         uuid::Uuid::new_v4().simple(),
     );
     {
-        let mut conn = s.db.lock().unwrap();
+        let mut conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         let mut e = db::get(&tx, endpoints::BUCKET, id)?
             .filter(|e| e["Type"] == EDGE_DOCKER || e["Type"] == EDGE_KUBE)
@@ -113,7 +113,12 @@ fn edge_host(rdockr_url: &str) -> ApiResult<String> {
 /// base64 (unpadded) of `rdockrURL|tunnelAddr|tunnelFingerprint|endpointID`.
 fn edge_key(rdockr_url: &str, host: &str, id: i64) -> String {
     let fp = crate::tunnel::fingerprint();
-    let raw = format!("{rdockr_url}|{host}:{TUNNEL_PORT}|{fp}|{id}");
+    let tunnel_host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let raw = format!("{rdockr_url}|{tunnel_host}:{TUNNEL_PORT}|{fp}|{id}");
     base64::engine::general_purpose::STANDARD_NO_PAD.encode(raw)
 }
 
@@ -169,9 +174,10 @@ async fn status(
 ) -> ApiResult<Response> {
     let hv = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or("");
     let edge_id = hv("X-RdockrAgent-EdgeID");
-    let conn = s.db.lock().unwrap();
+    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
     let mut e = db::get(&conn, endpoints::BUCKET, id)?.ok_or_else(untrusted)?;
-    if e["Type"] != EDGE_DOCKER && e["Type"] != EDGE_KUBE {
+    let orig_type = e["Type"].as_i64().unwrap_or(0);
+    if orig_type != EDGE_DOCKER && orig_type != EDGE_KUBE {
         return Err(untrusted());
     }
     let token = h
@@ -179,13 +185,18 @@ async fn status(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
-    if edge_id.is_empty() || edge_id.len() > 255 || !matches_credential(&conn, id, token)? {
+    if edge_id.is_empty() || !matches_credential(&conn, id, token)? {
         return Err(untrusted());
     }
+    let mut dirty = false;
     match e["EdgeID"].as_str().unwrap_or("") {
         // Only the first authenticated poll binds the environment to this agent.
         "" => {
-            if edge_id.contains(['/', '\\']) || edge_id == "." || edge_id == ".." {
+            if edge_id.contains(['/', '\\'])
+                || edge_id == "."
+                || edge_id == ".."
+                || edge_id.len() > 128
+            {
                 return Err(err(
                     StatusCode::BAD_REQUEST,
                     "Invalid Edge ID",
@@ -193,29 +204,50 @@ async fn status(
                 ));
             }
             e["EdgeID"] = edge_id.into();
+            dirty = true;
         }
         bound if bound != edge_id => return Err(untrusted()),
         _ => {}
     }
-    match hv("Rdockr-Agent-Platform") {
-        "1" if e["Type"] == EDGE_DOCKER => {}
-        "2" if e["Type"] == EDGE_KUBE => {}
+    let plat_type = match hv("Rdockr-Agent-Platform") {
+        "1" => EDGE_DOCKER,
+        "2" => EDGE_KUBE,
         _ => {
             return Err(err(
                 StatusCode::BAD_REQUEST,
                 "agent platform header is not valid",
-                "agent platform header must match the configured environment",
+                "agent platform header is missing or unknown",
             ));
         }
+    };
+    if plat_type != orig_type {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "agent platform header is not valid",
+            "agent platform header must match the configured environment",
+        ));
     }
-    e["Agent"]["Version"] = hv("Rdockr-Agent").into();
-    e["LastCheckInDate"] = (now_secs() as i64).into();
-    e["Heartbeat"] = true.into();
-    db::put(&conn, endpoints::BUCKET, id, &e)?;
-    let checkin = e["EdgeCheckinInterval"]
+    let raw_ver = hv("Rdockr-Agent");
+    let ver: String = raw_ver.chars().take(64).collect();
+    if e["Agent"]["Version"].as_str() != Some(ver.as_str()) {
+        e["Agent"]["Version"] = ver.into();
+        dirty = true;
+    }
+    let now = now_secs() as i64;
+    let last_in = e["LastCheckInDate"].as_i64().unwrap_or(0);
+    if dirty || e["Heartbeat"] != true || now.saturating_sub(last_in) >= 60 {
+        e["LastCheckInDate"] = now.into();
+        e["Heartbeat"] = true.into();
+        db::put(&conn, endpoints::BUCKET, id, &e)?;
+    }
+    let default_checkin = super::settings::load(&conn)?["EdgeAgentCheckinInterval"]
         .as_i64()
         .filter(|&i| i > 0)
         .unwrap_or(DEFAULT_CHECKIN);
+    let checkin = e["EdgeCheckinInterval"]
+        .as_i64()
+        .filter(|&i| i > 0)
+        .unwrap_or(default_checkin);
     let trusted = e["UserTrusted"] == true;
     drop(conn);
     let (status, port, credentials) = if trusted {
@@ -329,6 +361,7 @@ mod tests {
         };
         assert_eq!(poll("", "1").await.0, StatusCode::FORBIDDEN);
         assert_eq!(poll("a1", "9").await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(poll("a1", "2").await.0, StatusCode::BAD_REQUEST);
         let (code, v) = poll("a1", "1").await;
         assert_eq!(code, StatusCode::OK);
         assert_eq!(

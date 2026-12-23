@@ -4,7 +4,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg">
-  <img alt="rdockr: Docker, Swarm and Kubernetes. One container." src=".github/assets/banner-light.svg" width="100%">
+  <img alt="rdockr: Docker, Swarm and Kubernetes. One small Rust container." src=".github/assets/banner-light.svg" width="100%">
 </picture>
 
 **Manage Docker, Swarm and Kubernetes from one small Rust container.**
@@ -14,7 +14,10 @@
 [![Release][release-badge]][release] [![CI][ci-badge]][ci] [![License][license-badge]](LICENSE) [![GHCR][ghcr-badge]][ghcr] [![Stars][stars-badge]][stars]
 
 <!-- Demo video: replace with the uploaded demo.mp4 URL, e.g. https://github.com/user-attachments/assets/<id> -->
-<img alt="Walkthrough: first login, dashboard, containers, a container's details, images, environments and users (dark theme)" src=".github/assets/demo.webp" width="100%">
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset=".github/assets/screenshots/dashboard.png">
+  <img alt="Walkthrough: first login, dashboard, containers, a container's details, images, environments and users (dark theme)" src=".github/assets/demo.webp" width="100%">
+</picture>
 
 </div>
 
@@ -65,9 +68,12 @@ Stacks deploy from a compose file or a git repository, and every change lands in
 
 ## Quick start
 
+Run this in a fresh directory with Docker Engine and Compose installed. The setup
+mounts the local Docker socket; only give access to administrators you trust.
+
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/arumes31/rdockr/main/docker-compose.yml
-echo "DOCKER_GID=$(docker run --rm -v /var/run/docker.sock:/s alpine stat -c %g /s)" > .env
+gid=$(docker run --rm -v /var/run/docker.sock:/s alpine stat -c %g /s) && printf 'DOCKER_GID=%s\n' "$gid" > .env
 docker compose up -d --wait && docker logs rdockr 2>&1 | grep setup_token
 ```
 
@@ -224,7 +230,7 @@ Bundled third-party code keeps its own licence:
 [ci-badge]: https://img.shields.io/github/actions/workflow/status/arumes31/rdockr/ci.yml?branch=main&style=flat-square&labelColor=black&label=CI
 [ci]: https://github.com/arumes31/rdockr/actions/workflows/ci.yml
 [license-badge]: https://img.shields.io/github/license/arumes31/rdockr?style=flat-square&labelColor=black
-[ghcr-badge]: https://img.shields.io/badge/ghcr.io-arumes31%2Frdockr-3b3a8f?style=flat-square&labelColor=black&logo=docker
+[ghcr-badge]: https://img.shields.io/badge/ghcr.io-arumes31%2Frdockr-1f6f43?style=flat-square&labelColor=black&logo=docker
 [ghcr]: https://github.com/arumes31/rdockr/pkgs/container/rdockr
 [stars-badge]: https://img.shields.io/github/stars/arumes31/rdockr?style=flat-square&labelColor=black
 [stars]: https://github.com/arumes31/rdockr/stargazers
