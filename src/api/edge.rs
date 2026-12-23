@@ -330,6 +330,16 @@ mod tests {
         )
         .await;
         assert_eq!(denied, StatusCode::FORBIDDEN);
+        // Nothing is bound yet, so there is no device to trust.
+        let (code, _) = call(
+            &app,
+            "PUT",
+            "/api/endpoints/2",
+            Some(&jwt),
+            json!({"UserTrusted": true}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
         let (code, issued) = call(
             &app,
             "POST",

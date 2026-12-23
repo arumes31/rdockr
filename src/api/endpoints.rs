@@ -336,6 +336,12 @@ async fn update(
         if !v.is_boolean() {
             return Err(bad_request("Invalid UserTrusted"));
         }
+        let edge = [super::edge::EDGE_DOCKER, super::edge::EDGE_KUBE]
+            .contains(&e["Type"].as_i64().unwrap_or(0));
+        // Trust confirms a known device, so one must have checked in first.
+        if edge && *v == true && e["EdgeID"].as_str().unwrap_or("").is_empty() {
+            return Err(bad_request("No Edge agent has checked in yet"));
+        }
         e["UserTrusted"] = v.clone();
     }
     db::put(&conn, BUCKET, id, &e)?;
