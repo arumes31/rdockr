@@ -216,7 +216,7 @@ function renderSidebar(path) {
     return [...out, group(g)];
   });
   return h('nav', { class: 'sidebar', 'aria-label': 'Main' },
-    h('a', { class: 'brand', href: '#/dashboard' }, h('span', { class: 'mark', 'aria-hidden': 'true' }, 'r'), h('span', {}, 'rdockr')),
+    h('a', { class: 'brand', href: '#/dashboard' }, h('img', { class: 'mark', src: 'favicon.svg', alt: '' }), h('span', {}, 'rdockr')),
     h('ul', { class: 'groups' },
       favItems.length ? group({ id: 'favs', label: 'Favorites', icon: 'star', items: favItems }) : null,
       sectioned));
@@ -294,10 +294,12 @@ export async function switchEnv(id) {
   else location.hash = '#/dashboard';
 }
 
+const authLogo = () => h('h1', { class: 'auth-head' }, h('img', { class: 'logo', src: 'logo.svg', alt: 'rdockr' }));
+
 function renderRetry(errMsg) {
   clear(app, h('div', { class: 'auth' }, h('div', { class: 'auth-band' }),
     h('div', { class: 'auth-card' },
-      h('h1', {}, 'rdockr'),
+      authLogo(),
       h('p', { class: 'error', role: 'alert' }, errMsg || 'Failed to load.'),
       h('button', { type: 'button', class: 'btn btn-primary wide', onclick: () => route() }, 'Retry'))));
 }
@@ -377,7 +379,7 @@ async function authPage(path) {
       location.hash = '#/dashboard';
     } catch (ex) { err.textContent = ex.message; submit.disabled = false; }
   } },
-  h('div', { class: 'auth-head' }, h('span', { class: 'logo', 'aria-hidden': 'true' }, 'rd'), h('h1', {}, 'rdockr')),
+  authLogo(),
   h('p', { class: 'muted' }, setup ? 'Create the first administrator.' : 'Sign in to continue.'),
   field('Username', user), field('Password', pass, setup ? `At least ${min} characters.` : null),
   setup ? field('Confirm password', pass2) : null,

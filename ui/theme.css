@@ -131,10 +131,8 @@
 [data-login-layout="terminal"] .auth { background-color: #0c1012; }
 [data-login-layout="terminal"] .auth-band { display: none; }
 [data-login-layout="terminal"] .auth-card { background: #0f1517; color: #c9f7d4; border: 1px solid var(--bar); box-shadow: 0 0 0 4px rgba(0,0,0,.4); font-family: ui-monospace, Consolas, monospace; }
-[data-login-layout="terminal"] .auth-card h1::before { content: "$ "; color: var(--bar-light); }
 [data-login-layout="terminal"] .auth-card input { background: #0c1012; color: #c9f7d4; border-color: #2c3a3e; font-family: inherit; }
 [data-login-layout="terminal"] .auth-card .muted, [data-login-layout="terminal"] .field small { color: #7fa58a; }
-[data-login-layout="terminal"] .auth-head .logo { background: transparent; border: 1px solid var(--bar); }
 [data-login-layout="framed"] .auth-band { inset: 24px; height: auto; border: 2px solid var(--bar); background: transparent; }
 [data-login-layout="framed"] .auth-card { box-shadow: none; border: 1px solid var(--line); border-top: 6px solid var(--bar); }
 [data-login-layout="stacked"] .auth { align-content: center; }
