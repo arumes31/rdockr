@@ -10,6 +10,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - New logo: a Tarasque, the lion-faced, spike-shelled beast of legend, on the login page, in the
   sidebar, as the browser icon and in the README.
+- `RDOCKR_KUBE_AGENT_CA_FILE`: a CA bundle that direct Kubernetes agents must chain to. Without it,
+  their certificates stay pinned as before.
+
+### Changed
+
+- **Breaking:** Edge agents must send a per-environment credential, issued by an administrator with
+  `POST /api/endpoints/{id}/edge/credential`. Agents without it can no longer check in, new Edge
+  environments need an `https://` URL, and a device can be trusted only after it has checked in.
+  See [docs/edge-agents.md](docs/edge-agents.md).
+
+### Security
+
+- Image updates: kubectl 1.35.12 and patched Debian runtime packages. Both platform images are
+  scanned before any public tag points to them.
 
 ### Fixed
 
