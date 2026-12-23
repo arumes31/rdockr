@@ -23,6 +23,13 @@ COPY --from=registry.k8s.io/kubectl:v1.35.9@sha256:436cbaa8a019152063d638f412cf9
 # git for GitOps stacks; ca-certificates for https remotes and templates; curl for HEALTHCHECK.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates curl \
+ && apt-get install -y --no-install-recommends --only-upgrade \
+         libc-bin libc6 libzstd1 login.defs passwd \
+ && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libc6)" ge '2.41-12+deb13u6' \
+ && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libc-bin)" ge '2.41-12+deb13u6' \
+ && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libzstd1)" ge '1.5.7+dfsg-1+deb13u1' \
+ && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' login.defs)" ge '1:4.17.5-0+deb13u1' \
+ && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' passwd)" ge '1:4.17.5-0+deb13u1' \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --uid 10001 --create-home --home-dir /home/rdockr --shell /usr/sbin/nologin rdockr \
  && mkdir -m 0700 /data && chown rdockr:rdockr /data
