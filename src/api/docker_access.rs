@@ -15,7 +15,8 @@ use axum::{
 };
 use serde_json::{Value, json};
 
-const MAX_BODY: usize = 256 << 20;
+const MAX_REQ_JSON: usize = 4 << 20;
+const MAX_RES_JSON: usize = 32 << 20;
 
 #[derive(Debug, PartialEq)]
 enum Rule<'a> {
@@ -28,6 +29,46 @@ enum Rule<'a> {
     NetworkConnect(&'a str),
 }
 
+/// Strips a leading Docker API version segment (`v1.45/`), returning the remaining path.
+pub fn strip_api_version(path: &str) -> &str {
+    let path = path.trim_start_matches('/');
+    match path.split_once('/') {
+        Some((v, rest))
+            if v.starts_with('v')
+                && v.len() > 1
+                && v[1..].chars().all(|ch| ch.is_ascii_digit() || ch == '.') =>
+        {
+            rest
+        }
+        _ => path,
+    }
+}
+
+/// Rebuilds an `images/create` query string from allowlisted keys only, rejecting `fromSrc`
+/// (even percent-encoded like `from%53rc`) or empty `fromImage`.
+fn sanitize_pull_query(query: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(&format!("http://x/?{query}")).ok()?;
+    let mut from_image = false;
+    let mut kept = vec![];
+    for (k, v) in parsed.query_pairs() {
+        if k.eq_ignore_ascii_case("fromSrc") {
+            return None;
+        }
+        if k == "fromImage" && !v.is_empty() {
+            from_image = true;
+        }
+        if matches!(k.as_ref(), "fromImage" | "tag" | "platform" | "repo") {
+            kept.push((k.into_owned(), v.into_owned()));
+        }
+    }
+    if !from_image {
+        return None;
+    }
+    let mut out = reqwest::Url::parse("http://x/").ok()?;
+    out.query_pairs_mut().extend_pairs(kept);
+    out.query().map(str::to_string)
+}
+
 /// Maps a non-admin's Docker request (path without the API version prefix) to its rule.
 fn classify<'a>(m: &Method, p: &[&'a str], query: &str) -> Rule<'a> {
     use rc_type::*;
@@ -36,9 +77,7 @@ fn classify<'a>(m: &Method, p: &[&'a str], query: &str) -> Rule<'a> {
         ["_ping" | "version" | "info"] if get => Rule::Pass,
         ["images", "json"] if get => Rule::Pass,
         ["images", .., "json" | "history"] if get => Rule::Pass,
-        ["images", "create"]
-            if m == Method::POST && query.contains("fromImage=") && !query.contains("fromSrc") =>
-        {
+        ["images", "create"] if m == Method::POST && sanitize_pull_query(query).is_some() => {
             Rule::Pass
         }
         ["containers", "json"] if get => Rule::List(CONTAINER),
@@ -87,16 +126,44 @@ struct Ctx<'a> {
 impl Ctx<'_> {
     /// One request to the engine; `None` unless it answers 2xx with JSON.
     async fn engine(&self, method: Method, path: &str, body: Option<&Value>) -> Option<Value> {
+        self.engine_opt(method, path, body).await.ok().flatten()
+    }
+
+    /// Distinguishes HTTP 404 (`Ok(None)`) from engine/network errors (`Err`) so volume
+    /// existence checks fail closed.
+    async fn engine_opt(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> ApiResult<Option<Value>> {
         let req = Request::builder()
             .method(method)
             .header(header::CONTENT_TYPE, "application/json")
             .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
-            .ok()?;
+            .map_err(internal)?;
         let res = super::docker::send(self.s, self.endpoint, path, req).await;
-        if !res.status().is_success() {
-            return None;
+        if res.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
         }
-        serde_json::from_slice(&to_bytes(res.into_body(), MAX_BODY).await.ok()?).ok()
+        if !res.status().is_success() {
+            return Err(err(
+                StatusCode::BAD_GATEWAY,
+                "Unable to inspect Docker resource",
+                &format!("engine answered {}", res.status()),
+            ));
+        }
+        let bytes = to_bytes(res.into_body(), MAX_RES_JSON)
+            .await
+            .map_err(internal)?;
+        let v = serde_json::from_slice(&bytes).map_err(|e| {
+            err(
+                StatusCode::BAD_GATEWAY,
+                "Unexpected Docker response",
+                &e.to_string(),
+            )
+        })?;
+        Ok(Some(v))
     }
 
     async fn engine_id(&self) -> ApiResult<String> {
@@ -150,19 +217,31 @@ impl Ctx<'_> {
 
     fn rcs(&self) -> ApiResult<Vec<Value>> {
         Ok(crate::db::list(
-            &self.s.db.lock().unwrap(),
+            &self.s.db.lock().unwrap_or_else(|e| e.into_inner()),
             access::RESOURCE_CONTROLS,
         )?)
     }
 
-    /// Access to an existing resource; unknown resources are denied.
+    /// Access to an existing resource; unknown resources are denied. Enforces
+    /// `allowHostNamespaceForRegularUsers` on the `host` network even when referenced by ID.
     async fn may_use(&self, kind: i64, r: &str) -> ApiResult<bool> {
-        if kind == rc_type::NETWORK && ["bridge", "host", "none"].contains(&r) {
-            return Ok(true);
+        if kind == rc_type::NETWORK {
+            if r == "host" && !allowed(self.endpoint, "allowHostNamespaceForRegularUsers") {
+                return Ok(false);
+            }
+            if ["bridge", "host", "none"].contains(&r) {
+                return Ok(true);
+            }
         }
         let Some((id, obj)) = self.resolve(kind, r).await? else {
             return Ok(false);
         };
+        if kind == rc_type::NETWORK
+            && obj["Name"] == "host"
+            && !allowed(self.endpoint, "allowHostNamespaceForRegularUsers")
+        {
+            return Ok(false);
+        }
         let rc = self.rc_for(&self.rcs()?, kind, &id, &obj);
         Ok(access::rc_allows(rc.as_ref(), self.c, &self.teams))
     }
@@ -176,6 +255,60 @@ impl Ctx<'_> {
     }
 }
 
+/// Checks if a non-admin may access an exec/attach websocket target on `endpoint`.
+pub async fn check_ws_access(
+    s: &AppState,
+    c: &Claims,
+    endpoint: &Value,
+    is_exec: bool,
+    id: &str,
+) -> ApiResult<()> {
+    if c.is_admin() {
+        return Ok(());
+    }
+    let ctx = Ctx {
+        s,
+        c,
+        teams: access::team_ids(&s.db.lock().unwrap_or_else(|e| e.into_inner()), c.id)?,
+        endpoint,
+    };
+    if is_exec {
+        if !plain_ref(id) {
+            return Err(denied());
+        }
+        let info = ctx
+            .engine(Method::GET, &format!("/exec/{id}/json"), None)
+            .await
+            .ok_or_else(denied)?;
+        if info["ProcessConfig"]["privileged"] == true
+            && !allowed(endpoint, "allowPrivilegedModeForRegularUsers")
+        {
+            return Err(denied());
+        }
+        let cid = info["ContainerID"].as_str().ok_or_else(denied)?;
+        ctx.require(rc_type::CONTAINER, cid).await
+    } else {
+        ctx.require(rc_type::CONTAINER, id).await
+    }
+}
+
+/// Rejects encoded traversal/query/fragment characters in the raw URI path before routing.
+fn validate_raw_path(req_path: &str, decoded_path: &str) -> ApiResult<()> {
+    let lower = req_path.to_ascii_lowercase();
+    if lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%3f")
+        || lower.contains("%23")
+        || decoded_path
+            .bytes()
+            .any(|b| matches!(b, b'?' | b'#' | b'\\' | b' ' | b'\t') || b.is_ascii_control())
+    {
+        return Err(bad_request("Invalid Docker API path"));
+    }
+    Ok(())
+}
+
 /// Forwards a Docker API call for `c`. `path` is the proxied path without leading slash.
 pub async fn forward(
     s: &AppState,
@@ -184,16 +317,16 @@ pub async fn forward(
     path: &str,
     req: Request<Body>,
 ) -> ApiResult<Response> {
+    validate_raw_path(req.uri().path(), path)?;
     let segs: Vec<&str> = path.split('/').collect();
     if segs.iter().any(|x| x.is_empty() || *x == "." || *x == "..") {
         return Err(bad_request("Invalid Docker API path"));
     }
-    let versioned = segs[0]
-        .strip_prefix('v')
-        .is_some_and(|v| !v.is_empty() && v.chars().all(|ch| ch.is_ascii_digit() || ch == '.'));
-    let p = if versioned { &segs[1..] } else { &segs[..] };
+    let stripped = strip_api_version(path);
+    let p_segs: Vec<&str> = stripped.split('/').collect();
+    let p = p_segs.as_slice();
     let query = req.uri().query().unwrap_or("").to_string();
-    let target = format!(
+    let mut target = format!(
         "/{path}{}",
         if query.is_empty() {
             String::new()
@@ -204,10 +337,14 @@ pub async fn forward(
     let ctx = Ctx {
         s,
         c,
-        teams: access::team_ids(&s.db.lock().unwrap(), c.id)?,
+        teams: access::team_ids(&s.db.lock().unwrap_or_else(|e| e.into_inner()), c.id)?,
         endpoint,
     };
     let rule = classify(req.method(), p, &query);
+    if !c.is_admin() && matches!(rule, Rule::Pass) && p == ["images", "create"] {
+        let clean_q = sanitize_pull_query(&query).ok_or_else(denied)?;
+        target = format!("/{path}?{clean_q}");
+    }
     let inspect_path = req.method() == Method::GET
         && matches!(
             p,
@@ -238,8 +375,9 @@ pub async fn forward(
             if inspect_path {
                 return inspect(&ctx, kind, &target, req).await;
             }
-            if kind == rc_type::CONTAINER && p.get(2) == Some(&"exec") {
-                let (req, body) = buffer_json(req).await?;
+            if kind == rc_type::CONTAINER && matches!(p, ["containers", _, "exec"]) {
+                let (req, body) = checked_json(req).await?;
+                canonical_keys(&body, EXEC_FIELDS)?;
                 if body["Privileged"] == true
                     && !allowed(endpoint, "allowPrivilegedModeForRegularUsers")
                 {
@@ -263,7 +401,8 @@ pub async fn forward(
         }
         Rule::NetworkConnect(id) => {
             ctx.require(rc_type::NETWORK, id).await?;
-            let (req, body) = buffer_json(req).await?;
+            let (req, body) = checked_json(req).await?;
+            canonical_keys(&body, NETWORK_CONNECT_FIELDS)?;
             ctx.require(rc_type::CONTAINER, body["Container"].as_str().unwrap_or(""))
                 .await?;
             Ok(super::docker::send(s, endpoint, &target, req).await)
@@ -274,7 +413,7 @@ pub async fn forward(
 /// Reads a JSON request body, returning the request rebuilt with the same bytes.
 async fn buffer_json(req: Request<Body>) -> ApiResult<(Request<Body>, Value)> {
     let (parts, body) = req.into_parts();
-    let bytes = to_bytes(body, MAX_BODY)
+    let bytes = to_bytes(body, MAX_REQ_JSON)
         .await
         .map_err(|e| bad_request(&e.to_string()))?;
     let v = if bytes.is_empty() {
@@ -285,9 +424,115 @@ async fn buffer_json(req: Request<Body>) -> ApiResult<(Request<Body>, Value)> {
     Ok((Request::from_parts(parts, Body::from(bytes)), v))
 }
 
+/// Forward the same JSON object the authorization checks read, not the original
+/// encoding. In particular, Docker must never interpret repeated fields differently.
+async fn checked_json(req: Request<Body>) -> ApiResult<(Request<Body>, Value)> {
+    let (req, value) = buffer_json(req).await?;
+    if !value.is_object() {
+        return Err(bad_request("Docker request body must be an object"));
+    }
+    let (mut parts, _) = req.into_parts();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.remove(header::TRANSFER_ENCODING);
+    parts.headers.remove(header::CONTENT_ENCODING);
+    Ok((
+        Request::from_parts(parts, Body::from(value.to_string())),
+        value,
+    ))
+}
+
+const EXEC_FIELDS: &[&str] = &["Privileged"];
+const NETWORK_CONNECT_FIELDS: &[&str] = &["Container"];
+const VOLUME_FIELDS: &[&str] = &[
+    "Name",
+    "Driver",
+    "DriverOpts",
+    "ClusterVolumeSpec",
+    "Labels",
+];
+const NETWORK_FIELDS: &[&str] = &["Name", "Driver", "Options", "IPAM", "Labels"];
+const CONTAINER_FIELDS: &[&str] = &["HostConfig", "NetworkingConfig", "Labels"];
+const HOST_FIELDS: &[&str] = &[
+    "Privileged",
+    "Devices",
+    "DeviceRequests",
+    "DeviceCgroupRules",
+    "CapAdd",
+    "Sysctls",
+    "SecurityOpt",
+    "MaskedPaths",
+    "ReadonlyPaths",
+    "Runtime",
+    "CgroupParent",
+    "NetworkMode",
+    "Links",
+    "PidMode",
+    "IpcMode",
+    "UTSMode",
+    "UsernsMode",
+    "CgroupnsMode",
+    "VolumesFrom",
+    "Binds",
+    "Mounts",
+];
+
+/// Docker's Go decoder matches case variants; the authorization checks below
+/// use exact keys. Only inspect structural maps, not caller-defined map entries
+/// such as labels or the network names in EndpointsConfig.
+fn canonical_keys(value: &Value, fields: &[&str]) -> ApiResult<()> {
+    if let Some(fields_in_request) = value.as_object() {
+        for key in fields_in_request.keys() {
+            if !key.is_ascii()
+                || fields
+                    .iter()
+                    .any(|field| key != *field && key.eq_ignore_ascii_case(field))
+            {
+                return Err(bad_request("Noncanonical Docker request field"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_no_reserved_labels(labels: &Value) -> ApiResult<()> {
+    if let Some(map) = labels.as_object() {
+        for k in map.keys() {
+            if [
+                "com.docker.compose.",
+                "com.docker.stack.",
+                "com.docker.swarm.",
+            ]
+            .iter()
+            .any(|p| k.starts_with(p))
+            {
+                return Err(denied());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn container_keys(value: &Value) -> ApiResult<()> {
+    canonical_keys(value, CONTAINER_FIELDS)?;
+    let host = &value["HostConfig"];
+    canonical_keys(host, HOST_FIELDS)?;
+    for mount in host["Mounts"].as_array().into_iter().flatten() {
+        canonical_keys(mount, &["Type", "Source", "VolumeOptions"])?;
+        canonical_keys(&mount["VolumeOptions"], &["DriverConfig", "Labels"])?;
+    }
+    let networking = &value["NetworkingConfig"];
+    canonical_keys(networking, &["EndpointsConfig"])?;
+    if let Some(endpoints) = networking["EndpointsConfig"].as_object() {
+        for endpoint in endpoints.values() {
+            canonical_keys(endpoint, &["Links"])?;
+        }
+    }
+    Ok(())
+}
+
 async fn read_json(res: Response) -> ApiResult<(StatusCode, Value)> {
     let status = res.status();
-    let bytes = to_bytes(res.into_body(), MAX_BODY)
+    let bytes = to_bytes(res.into_body(), MAX_RES_JSON)
         .await
         .map_err(internal)?;
     let v = serde_json::from_slice(&bytes).map_err(|e| {
@@ -496,6 +741,7 @@ async fn check_container(ctx: &Ctx<'_>, endpoint: &Value, v: &Value) -> ApiResul
                     !m["VolumeOptions"]["DriverConfig"].is_null(),
                     "allowBindMountsForRegularUsers",
                 )?;
+                check_no_reserved_labels(&m["VolumeOptions"]["Labels"])?;
                 if let Some(src) = m["Source"].as_str().filter(|s| !s.is_empty()) {
                     volumes.push(src.to_string());
                 }
@@ -503,14 +749,15 @@ async fn check_container(ctx: &Ctx<'_>, endpoint: &Value, v: &Value) -> ApiResul
             _ => return Err(denied()),
         }
     }
+    check_no_reserved_labels(&v["Labels"])?;
     // Existing volumes must be the user's; missing ones are created fresh by the engine.
     for name in volumes {
         if !plain_ref(&name) {
             return Err(denied());
         }
         if ctx
-            .engine(Method::GET, &format!("/volumes/{name}"), None)
-            .await
+            .engine_opt(Method::GET, &format!("/volumes/{name}"), None)
+            .await?
             .is_some()
         {
             ctx.require(rc_type::VOLUME, &name).await?;
@@ -526,25 +773,43 @@ async fn create(
     target: &str,
     req: Request<Body>,
 ) -> ApiResult<Response> {
-    let (req, body) = buffer_json(req).await?;
+    let (req, body) = if ctx.c.is_admin() {
+        buffer_json(req).await?
+    } else {
+        checked_json(req).await?
+    };
+    if !ctx.c.is_admin() {
+        match kind {
+            rc_type::VOLUME => canonical_keys(&body, VOLUME_FIELDS)?,
+            rc_type::NETWORK => canonical_keys(&body, NETWORK_FIELDS)?,
+            _ => {}
+        }
+    }
     match kind {
         _ if ctx.c.is_admin() => {}
-        rc_type::CONTAINER => check_container(ctx, endpoint, &body).await?,
-        // Local-driver options can bind a host path into the volume.
-        rc_type::VOLUME
-            if non_empty(&body["DriverOpts"])
-                && !allowed(endpoint, "allowBindMountsForRegularUsers") =>
-        {
-            return Err(denied());
+        rc_type::CONTAINER => {
+            container_keys(&body)?;
+            check_container(ctx, endpoint, &body).await?;
         }
-        // The engine answers an existing name with that volume; it must not change hands.
         rc_type::VOLUME => {
+            check_no_reserved_labels(&body["Labels"])?;
+            let driver = body["Driver"].as_str().unwrap_or("");
+            let custom_driver = !driver.is_empty() && driver != "local";
+            // Local-driver options, custom drivers, and cluster volume specs can mount host paths.
+            if (non_empty(&body["DriverOpts"])
+                || custom_driver
+                || !body["ClusterVolumeSpec"].is_null())
+                && !allowed(endpoint, "allowBindMountsForRegularUsers")
+            {
+                return Err(denied());
+            }
+            // The engine answers an existing name with that volume; it must not change hands.
             let name = body["Name"].as_str().unwrap_or("");
             if !name.is_empty()
                 && (!plain_ref(name)
                     || ctx
-                        .engine(Method::GET, &format!("/volumes/{name}"), None)
-                        .await
+                        .engine_opt(Method::GET, &format!("/volumes/{name}"), None)
+                        .await?
                         .is_some())
             {
                 return Err(err(
@@ -552,6 +817,23 @@ async fn create(
                     "volume already exists",
                     "volume already exists",
                 ));
+            }
+        }
+        rc_type::NETWORK => {
+            check_no_reserved_labels(&body["Labels"])?;
+            let driver = body["Driver"].as_str().unwrap_or("");
+            if !matches!(driver, "" | "bridge" | "overlay") {
+                return Err(denied());
+            }
+            if let Some(opts) = body["Options"].as_object()
+                && opts.keys().any(|k| {
+                    k.eq_ignore_ascii_case("parent")
+                        || k.eq_ignore_ascii_case("macvlan_mode")
+                        || k.eq_ignore_ascii_case("ipvlan_mode")
+                        || k.eq_ignore_ascii_case("com.docker.network.bridge.name")
+                })
+            {
+                return Err(denied());
             }
         }
         _ => {}
@@ -572,8 +854,22 @@ async fn create(
     if resource_id.is_empty() || resource_id.starts_with('_') {
         return Err(internal("Docker did not return the new resource's id"));
     }
-    let conn = ctx.s.db.lock().unwrap();
-    access::delete_rcs_for(&conn, &resource_id, kind)?;
+    let conn = ctx.s.db.lock().unwrap_or_else(|e| e.into_inner());
+    // Never replace an existing resource control (guards against idempotent create races).
+    if let Some(existing) = access::find_rc(&conn, &resource_id, kind)? {
+        if !ctx.c.is_admin() {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "resource already exists",
+                "resource already exists",
+            ));
+        }
+        if kind == rc_type::VOLUME {
+            v["ResourceID"] = resource_id.into();
+        }
+        decorate(&mut v, Some(&existing));
+        return Ok(json_response(status, &v));
+    }
     let mut rc = access::new_rc(&resource_id, kind, &[ctx.c.id], &[]);
     crate::db::insert(&conn, access::RESOURCE_CONTROLS, &mut rc)?;
     if kind == rc_type::VOLUME {
@@ -624,6 +920,11 @@ mod tests {
         assert_eq!(c(Method::POST, "images/create", "fromImage=nginx"), "Pass");
         for (m, p, q) in [
             (Method::POST, "images/create", "fromSrc=-"),
+            (
+                Method::POST,
+                "images/create",
+                "fromImage=&from%53rc=http://169.254.169.254/",
+            ),
             (Method::POST, "containers/prune", ""),
             (Method::POST, "volumes/prune", ""),
             (Method::GET, "events", ""),
@@ -637,6 +938,66 @@ mod tests {
         ] {
             assert_eq!(c(m.clone(), p, q), "Deny", "{m} {p}");
         }
+    }
+
+    #[test]
+    fn authorized_json_fields_are_canonical() {
+        assert!(canonical_keys(&json!({"Name": "demo"}), VOLUME_FIELDS).is_ok());
+        assert!(canonical_keys(&json!({"name": "demo"}), VOLUME_FIELDS).is_err());
+        assert!(
+            container_keys(&json!({
+                "NetworkingConfig": {"EndpointsConfig": {"test-network": {}}},
+                "Labels": {"example.test/例": "x"}
+            }))
+            .is_ok()
+        );
+        assert!(container_keys(&json!({"NetworkingConfig": {"endpointsconfig": {}}})).is_err());
+    }
+
+    #[tokio::test]
+    async fn forward_only_the_parsed_json_representation() {
+        let req = Request::builder()
+            .header(header::CONTENT_LENGTH, "23")
+            .body(Body::from(r#"{"Name":"a","Name":"b"}"#))
+            .unwrap();
+        let (req, parsed) = checked_json(req).await.unwrap();
+        assert!(!req.headers().contains_key(header::CONTENT_LENGTH));
+        assert_eq!(parsed, json!({"Name": "b"}));
+        let body = to_bytes(req.into_body(), MAX_REQ_JSON).await.unwrap();
+        assert_eq!(body.as_ref(), br#"{"Name":"b"}"#);
+    }
+
+    #[test]
+    fn raw_path_and_pull_query_validation() {
+        assert!(
+            validate_raw_path(
+                "/api/endpoints/1/docker/containers/c1/exec",
+                "containers/c1/exec"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_raw_path(
+                "/api/endpoints/1/docker/containers/c1/exec%3Fx=1",
+                "containers/c1/exec?x=1"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_raw_path(
+                "/api/endpoints/1/docker/containers/..%2Fc2",
+                "containers/../c2"
+            )
+            .is_err()
+        );
+        assert_eq!(
+            sanitize_pull_query("fromImage=nginx&tag=latest&evil=1").as_deref(),
+            Some("fromImage=nginx&tag=latest")
+        );
+        assert!(sanitize_pull_query("fromImage=&from%53rc=-").is_none());
+        assert!(sanitize_pull_query("fromImage=nginx&fromSrc=http://127.0.0.1").is_none());
+        assert!(check_no_reserved_labels(&json!({"com.docker.compose.project": "prod"})).is_err());
+        assert!(check_no_reserved_labels(&json!({"app": "demo"})).is_ok());
     }
 
     /// A tiny Docker engine: containers c1, c2; volumes v1, v2; engine id ENG.
@@ -838,6 +1199,20 @@ mod tests {
                 "bob {m} {p}: {st_}"
             );
         }
+
+        // A noncanonical, otherwise harmless option is rejected at the proxy.
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &d("volumes/create"),
+                Some(&bt),
+                json!({"name": "ordinary-test-volume"}),
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
 
         // Create: dangerous settings are refused, a plain container gets a private control.
         for hc in [

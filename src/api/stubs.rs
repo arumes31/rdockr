@@ -43,16 +43,34 @@ async fn nodes() -> Json<Value> {
     Json(json!({ "nodes": 1 }))
 }
 
-async fn summary(State(s): State<AppState>) -> ApiResult<Json<Value>> {
-    let eps = db::list(&s.db.lock().unwrap(), endpoints::BUCKET)?;
+async fn summary(
+    State(s): State<AppState>,
+    axum::Extension(c): axum::Extension<super::Claims>,
+) -> ApiResult<Json<Value>> {
+    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+    let mut eps = vec![];
+    for e in db::list(&conn, endpoints::BUCKET)? {
+        if super::access::can_use_endpoint(&conn, &c, &e)? {
+            eps.push(e);
+        }
+    }
     let n = eps.len();
     // Status 1 = up, 2 = down (set by the snapshot loop); anything else counts as neither.
     let up = eps.iter().filter(|e| e["Status"] == 1).count();
     let down = eps.iter().filter(|e| e["Status"] == 2).count();
+    let unassigned = eps
+        .iter()
+        .filter(|e| e["GroupId"].as_i64().unwrap_or(1) == 1)
+        .count();
+    let kube = eps
+        .iter()
+        .filter(|e| matches!(e["Type"].as_i64(), Some(5..=7)))
+        .count();
+    let docker = n.saturating_sub(kube);
     Ok(Json(json!({
-        "total": n, "up": up, "down": down, "outdated": 0, "unassigned": n,
-        "byGroup": [{ "groupID": 1, "groupName": "Unassigned", "count": n }],
-        "byPlatformType": { "docker": n, "kubernetes": 0, "azure": 0, "podman": 0 },
+        "total": n, "up": up, "down": down, "outdated": 0, "unassigned": unassigned,
+        "byGroup": [{ "groupID": 1, "groupName": "Unassigned", "count": unassigned }],
+        "byPlatformType": { "docker": docker, "kubernetes": kube, "azure": 0, "podman": 0 },
         "byHealth": { "down": down, "outdated": 0, "up": up, "heartbeat": 0 }
     })))
 }

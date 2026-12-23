@@ -47,8 +47,6 @@ const P = {
   full: 'M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5',
   term: 'M4 5h16v14H4zM7 9l3 3-3 3M12 15h5',
   user: 'M12 12a4 4 0 100-8 4 4 0 000 8zM4 21c0-4 4-6 8-6s8 2 8 6',
-  up: 'M12 19V5M6 11l6-6 6 6',
-  dn: 'M12 5v14M6 13l6 6 6-6',
   refresh: 'M20 11a8 8 0 10-2 6M20 4v7h-7',
   filter: 'M3 4h18l-7 9v6l-4 2v-8z',
   play: 'M7 4l13 8-13 8z',
@@ -58,8 +56,6 @@ const P = {
   logs: 'M4 6h16M4 10h16M4 14h10M4 18h12',
   stats: 'M4 20V10M10 20V4M16 20v-7M22 20H2',
   info: 'M12 22a10 10 0 100-20 10 10 0 000 20zM12 11v6M12 7h.01',
-  tag: 'M3 12V3h9l9 9-9 9zM7.5 7.5h.01',
-  folder: 'M3 6h6l2 2h10v11H3z',
   pull: 'M12 3v12M7 10l5 5 5-5M4 20h16',
   key: 'M14 10a4 4 0 10-1 2.6L21 21M17 17l2-2',
   check: 'M5 12l5 5 9-10',
@@ -120,4 +116,36 @@ export function field(label, input, hint) {
   const id = input.id || `f${Math.random().toString(36).slice(2, 8)}`;
   input.id = id;
   return h('div', { class: 'field' }, h('label', { for: id }, label), input, hint ? h('small', {}, hint) : null);
+}
+
+/** Close open dropdown menus except an optional active menu element. */
+export function closeMenus(except) {
+  document.querySelectorAll('.menu').forEach((m) => {
+    if (m !== except) {
+      m.hidden = true;
+      m.previousElementSibling?.setAttribute('aria-expanded', 'false');
+    }
+  });
+}
+
+let menusWired = false;
+/** Dropdown button + menu with shared outside-click / Escape dismissal and aria-expanded sync. */
+export function dropdown(btn, items, { right = false, cls = '' } = {}) {
+  if (!menusWired) {
+    menusWired = true;
+    document.addEventListener('click', (e) => { if (!e.target.closest('.dropdown')) closeMenus(); });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeMenus(); });
+  }
+  const menuCls = ['menu', right ? 'right' : '', cls].filter(Boolean).join(' ');
+  const menu = h('div', { class: menuCls, role: 'menu', hidden: true }, items);
+  menu.addEventListener('click', (e) => { if (e.target.closest('[role^="menuitem"]')) closeMenus(); });
+  btn.setAttribute('aria-haspopup', 'menu');
+  btn.setAttribute('aria-expanded', 'false');
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    closeMenus(menu);
+    menu.hidden = !menu.hidden;
+    btn.setAttribute('aria-expanded', String(!menu.hidden));
+  });
+  return h('div', { class: 'dropdown' }, btn, menu);
 }

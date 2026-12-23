@@ -86,21 +86,31 @@ pub fn is_leader(c: &db::Db, user_id: i64, team_id: i64) -> rusqlite::Result<boo
         .any(|m| m["TeamID"] == team_id && m["Role"] == TEAM_LEADER))
 }
 
-/// Admins use every environment; others need an entry in its user or team access policies.
-/// shortcut: endpoint-group policies are not consulted (groups arrive in Phase 4.4).
+/// Admins use every environment; others need an entry in the environment's or its group's
+/// user or team access policies.
 pub fn can_use_endpoint(c: &db::Db, who: &Claims, e: &Value) -> rusqlite::Result<bool> {
     if who.is_admin() {
         return Ok(true);
     }
-    let has = |field: &str, id: i64| {
-        e[field]
-            .as_object()
-            .is_some_and(|m| m.contains_key(&id.to_string()))
+    let teams = team_ids(c, who.id)?;
+    let allows = |obj: &Value| {
+        let has = |field: &str, id: i64| {
+            obj[field]
+                .as_object()
+                .is_some_and(|m| m.contains_key(&id.to_string()))
+        };
+        has("UserAccessPolicies", who.id) || teams.iter().any(|t| has("TeamAccessPolicies", *t))
     };
-    Ok(has("UserAccessPolicies", who.id)
-        || team_ids(c, who.id)?
-            .into_iter()
-            .any(|t| has("TeamAccessPolicies", t)))
+    if allows(e) {
+        return Ok(true);
+    }
+    let gid = e["GroupId"].as_i64().unwrap_or(1);
+    if let Some(g) = db::get(c, super::endpoint_groups::BUCKET, gid)?
+        && allows(&g)
+    {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Whether `who` (in `teams`) may use the resource guarded by `rc`. No control = admins only.
@@ -175,6 +185,25 @@ pub fn purge_principal(c: &db::Db, p: Principal) -> rusqlite::Result<()> {
                 &e,
             )?;
         }
+    }
+    for mut g in db::list(c, super::endpoint_groups::BUCKET)? {
+        if let Some(o) = g[policy].as_object_mut()
+            && o.remove(&id.to_string()).is_some()
+        {
+            db::put(
+                c,
+                super::endpoint_groups::BUCKET,
+                g["Id"].as_i64().unwrap_or_default(),
+                &g,
+            )?;
+        }
+    }
+    if matches!(p, Principal::Team(_))
+        && let Some(mut st) = db::get(c, super::settings::BUCKET, 1)?
+        && st["OAuthSettings"]["DefaultTeamID"] == id
+    {
+        st["OAuthSettings"]["DefaultTeamID"] = 0.into();
+        db::put(c, super::settings::BUCKET, 1, &st)?;
     }
     for mut r in db::list(c, RESOURCE_CONTROLS)? {
         if let Some(a) = r[rc_field].as_array_mut() {

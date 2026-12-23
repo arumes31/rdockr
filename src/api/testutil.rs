@@ -16,7 +16,7 @@ pub fn state(setup_token: Option<&str>) -> AppState {
     AppState {
         db: Arc::new(Mutex::new(conn)),
         secret: Arc::new(b"test-secret-test-secret-test-secret-test".to_vec()),
-        instance_id: Arc::new("test".into()),
+        instance_id: Arc::new(uuid::Uuid::new_v4().to_string()),
         setup_token: setup_token.map(|t| Arc::new(t.to_string())),
         revoked: Default::default(),
     }

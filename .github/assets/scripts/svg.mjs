@@ -2,7 +2,7 @@
 // Usage: node .github/assets/scripts/svg.mjs   (then run svgo, see ../README.md)
 // Every element is authored in its final state; animations start from the hidden state with
 // fill-mode `both`, so `prefers-reduced-motion` (animation: none) shows the finished frame.
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const out = fileURLToPath(new URL('..', import.meta.url));
@@ -10,19 +10,20 @@ const SANS = `system-ui,-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,s
 const MONO = `ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace`;
 
 const THEMES = {
-  dark: { bg: '#14161b', panel: '#1e2129', line: '#333845', text: '#ffffff', muted: '#9aa3ad', primary: '#3b3a8f', accent: '#b4b3f5', up: '#3fb950', dot: '#ffffff', grad: ['#14161b', '#23224f', '#14161b'] },
-  light: { bg: '#f6f6fc', panel: '#ffffff', line: '#d9d9ee', text: '#1d1c4a', muted: '#5d5f7a', primary: '#3b3a8f', accent: '#6d6bd6', up: '#2e8540', dot: '#1d1c4a', grad: ['#f6f6fc', '#e3e2fb', '#f6f6fc'] },
+  dark: { bg: '#111a15', panel: '#17241d', line: '#2b4336', text: '#ffffff', muted: '#9db3a6', primary: '#1f6f43', accent: '#8ccb93', up: '#3fb950', dot: '#ffffff', grad: ['#111a15', '#134a2e', '#111a15'] },
+  light: { bg: '#f4f8f3', panel: '#ffffff', line: '#cfe0d2', text: '#0a2417', muted: '#4c6355', primary: '#1f6f43', accent: '#45a068', up: '#2e8540', dot: '#0a2417', grad: ['#f4f8f3', '#d3e8d5', '#f4f8f3'] },
 };
 
 const reduced = `@media (prefers-reduced-motion:reduce){*{animation:none!important}}`;
 const svg = (w, h, label, css, body) =>
   `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" ${label ? `role="img" aria-label="${label}"` : `aria-hidden="true"`}><style>${css}${reduced}</style>${body}</svg>\n`;
 
-// Logo mark: a rounded box holding three stacked container bars.
-const LOGO = ['M8 0h64a8 8 0 0 1 8 8v64a8 8 0 0 1-8 8H8a8 8 0 0 1-8-8V8a8 8 0 0 1 8-8z', 'M16 20h48v10H16z', 'M16 35h48v10H16z', 'M16 50h30v10H16z'];
+// The app logo, embedded so the banner stays one self-contained file.
+const LOGO = readFileSync(new URL('../../../ui/logo.svg', import.meta.url), 'utf8')
+  .replace('<svg ', '<svg x="50" y="14" width="326" height="280" ');
 
 function banner(t) {
-  const tagline = 'Docker, Swarm and Kubernetes. One container.';
+  const tagline = 'One small Rust container.';
   const fs = 26, tw = Math.ceil(tagline.length * fs * 0.6); // monospace advance is 0.6em
   const css = `
 .g{animation:shift 8s ease-in-out infinite alternate}
@@ -31,12 +32,9 @@ function banner(t) {
 .b2{animation:drift 9s ease-in-out -3s infinite alternate-reverse}
 .b3{animation:drift 12s ease-in-out -6s infinite alternate}
 @keyframes drift{from{transform:translate(-40px,10px)}to{transform:translate(40px,-10px)}}
-.ls{fill:none;stroke:${t.accent};stroke-width:3;stroke-dasharray:1;animation:draw 1.5s ease-out both}
-@keyframes draw{from{stroke-dashoffset:1}to{stroke-dashoffset:0}}
-.lf{animation:fade .5s ease-out 1.4s both}
+.lf{animation:fade .8s ease-out .2s both}
 @keyframes fade{from{opacity:0}to{opacity:1}}
-.name{font:700 88px ${SANS};fill:${t.text};animation:up .6s ease-out .8s both}
-@keyframes up{from{opacity:0;transform:translateY(16px)}to{opacity:1;transform:translateY(0)}}
+.lead{font:700 44px ${SANS};fill:${t.text}}
 .tag{font:400 ${fs}px ${MONO};fill:${t.muted}}
 .clip{transform-box:fill-box;transform-origin:left;animation:type 2.2s steps(${tagline.length}) 1.5s both}
 @keyframes type{from{transform:scaleX(0)}to{transform:scaleX(1)}}
@@ -58,21 +56,22 @@ function banner(t) {
 <filter id="blur" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="60"/></filter>
 <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1.5" fill="${t.dot}"/></pattern>
 <pattern id="stripe" width="14" height="14" patternUnits="userSpaceOnUse" patternTransform="rotate(135)"><path d="M0 0v14" stroke="${t.primary}" stroke-width="2"/></pattern>
-<clipPath id="typed"><rect class="clip" x="276" y="196" width="${tw + 4}" height="40"/></clipPath>
+<clipPath id="typed"><rect class="clip" x="416" y="208" width="${tw + 4}" height="40"/></clipPath>
 </defs>
 <rect width="1280" height="320" fill="${t.bg}"/>
 <rect class="g" width="2560" height="320" fill="url(#gr)"/>
 <g filter="url(#blur)" opacity=".55"><circle class="b1" cx="300" cy="60" r="140" fill="${t.primary}"/><circle class="b2" cx="900" cy="300" r="160" fill="${t.accent}" opacity=".6"/><circle class="b3" cx="1150" cy="40" r="110" fill="${t.primary}"/></g>
 <rect width="1280" height="320" fill="url(#dots)" opacity=".05"/>
 <rect x="0" y="304" width="1280" height="16" fill="url(#stripe)" opacity=".5"/>
-<g transform="translate(150 104)"><g class="lf" fill="${t.primary}" stroke="${t.accent}" stroke-width="3">${LOGO.map((d, i) => `<path d="${d}"${i ? ` fill="${t.accent}" stroke="none"` : ''}/>`).join('')}</g>${LOGO.map((d) => `<path class="ls" pathLength="1" d="${d}"/>`).join('')}</g>
-<text class="name" x="270" y="178">rdockr</text>
-<g clip-path="url(#typed)"><text class="tag" x="278" y="226">${tagline}</text></g>
-<rect class="caret" x="${280 + tw}" y="205" width="3" height="28"/>
+<g class="lf">${LOGO}</g>
+<text class="lead" x="418" y="138">Docker, Swarm and</text>
+<text class="lead" x="418" y="188">Kubernetes</text>
+<g clip-path="url(#typed)"><text class="tag" x="418" y="238" textLength="${tw}">${tagline}</text></g>
+<rect class="caret" x="${422 + tw}" y="216" width="3" height="28"/>
 ${card('f1', 1000, 70, 230, t.up, 'web', 'nginx:alpine · running')}
 ${card('f2', 960, 142, 250, t.accent, 'stack deployed', 'git · main@4f2c1e9')}
 ${card('f3', 1020, 214, 210, t.up, 'edge-01', 'tunnel · connected')}`;
-  return svg(1280, 320, 'rdockr: Docker, Swarm and Kubernetes. One container.', css, body);
+  return svg(1280, 320, 'rdockr: Docker, Swarm and Kubernetes. One small Rust container.', css, body);
 }
 
 // Feature icons, 32x32 stroke paths.

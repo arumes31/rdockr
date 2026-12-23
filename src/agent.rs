@@ -4,7 +4,7 @@
 //! first client certificate that connects is pinned: from then on only that master is served.
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime, pem::PemObject};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
@@ -61,10 +61,22 @@ pub fn allowed(nets: &[Net], ip: IpAddr) -> bool {
 }
 
 pub fn fingerprint(cert: &[u8]) -> String {
-    Sha256::digest(cert)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    crate::agentsign::hex(&Sha256::digest(cert))
+}
+
+/// Normalizes and validates a SHA-256 certificate fingerprint (optional `sha256:` prefix and
+/// colons stripped, lowercase, exactly 64 ASCII hex chars).
+pub fn normalize_fingerprint(s: &str) -> Result<String, String> {
+    let s = s.trim();
+    let s = s
+        .strip_prefix("sha256:")
+        .or_else(|| s.strip_prefix("SHA256:"))
+        .unwrap_or(s);
+    let hex: String = s.chars().filter(|c| *c != ':').collect();
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("expected a 64-character SHA-256 hex fingerprint".into());
+    }
+    Ok(hex.to_ascii_lowercase())
 }
 
 /// Asks every client for a certificate and checks it proves the key; who it is gets decided by
@@ -105,29 +117,50 @@ impl ClientCertVerifier for AnyClient {
     }
 }
 
-/// The pinned master fingerprint. The first caller writes it (create_new, so one wins a race);
-/// every later caller must match it.
-pub fn check_pin(file: &Path, fp: &str) -> bool {
-    use std::io::Write;
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(file)
-    {
-        Ok(mut f) => {
-            let ok = f
-                .write_all(fp.as_bytes())
-                .and_then(|_| f.sync_all())
-                .is_ok();
-            if ok {
-                println!("agent: locked to master {fp}");
-            } else {
-                // A partial pin would refuse the real master forever; the next caller retries.
-                let _ = std::fs::remove_file(file);
+/// In-memory + atomic on-disk master certificate pin (no TOCTOU race or per-connection disk read).
+pub struct Pin {
+    file: PathBuf,
+    current: Mutex<Option<String>>,
+}
+
+impl Pin {
+    pub fn load(file: PathBuf) -> Self {
+        let initial = match std::fs::read_to_string(&file) {
+            Ok(s) => {
+                let t = s.trim().to_ascii_lowercase();
+                if t.is_empty() {
+                    panic!("pin file {} is empty", file.display());
+                }
+                Some(t)
             }
-            ok
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => panic!("cannot read pin file {}: {e}", file.display()),
+        };
+        Self {
+            file,
+            current: Mutex::new(initial),
         }
-        Err(_) => std::fs::read_to_string(file).is_ok_and(|p| p.trim() == fp),
+    }
+
+    pub fn check(&self, fp: &str) -> bool {
+        let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pinned) = guard.as_deref() {
+            return crate::api::auth::constant_time_eq(pinned.as_bytes(), fp.as_bytes());
+        }
+        if let Err(e) = crate::tunnel::write_private(&self.file, fp) {
+            eprintln!("agent: cannot write pin {}: {e}", self.file.display());
+            return false;
+        }
+        println!("agent: locked to master {fp}");
+        *guard = Some(fp.to_string());
+        true
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 }
 
@@ -142,15 +175,7 @@ fn load_or_create_cert(dir: &Path) -> (Vec<CertificateDer<'static>>, PrivateKeyD
             .filter(|s| !s.is_empty());
         let ck = rcgen::generate_simple_self_signed(names.collect::<Vec<_>>())
             .expect("generate agent certificate");
-        use std::{io::Write, os::unix::fs::OpenOptionsExt};
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&k)
-            .and_then(|mut f| f.write_all(ck.signing_key.serialize_pem().as_bytes()))
-            .expect("write agent key");
+        crate::tunnel::write_private(&k, &ck.signing_key.serialize_pem()).expect("write agent key");
         std::fs::write(&c, ck.cert.pem()).expect("write agent cert");
     }
     let certs = CertificateDer::pem_file_iter(&c)
@@ -168,18 +193,21 @@ pub async fn run() {
         .expect("AGENT_ALLOW");
     let listen = std::env::var("AGENT_LISTEN").unwrap_or_else(|_| "[::]:9001".into());
     let sock = std::env::var("AGENT_DOCKER_SOCK").unwrap_or_else(|_| "/var/run/docker.sock".into());
-    let pin = dir.join("master.pin");
+    let pin_path = dir.join("master.pin");
+    let pin = Arc::new(Pin::load(pin_path.clone()));
     // Pre-pin from the environment so nobody can race the master to the first connection.
     match std::env::var("AGENT_MASTER_FINGERPRINT") {
         Ok(fp) if !fp.trim().is_empty() => {
-            if !check_pin(&pin, &fp.trim().to_lowercase()) {
+            let norm = normalize_fingerprint(&fp)
+                .unwrap_or_else(|e| panic!("AGENT_MASTER_FINGERPRINT: {e}"));
+            if !pin.check(&norm) {
                 panic!(
                     "AGENT_MASTER_FINGERPRINT differs from the pinned master in {}",
-                    pin.display()
+                    pin_path.display()
                 );
             }
         }
-        _ if !pin.exists() => eprintln!(
+        _ if !pin.is_pinned() => eprintln!(
             "agent: WARNING no AGENT_MASTER_FINGERPRINT; the first allowed client to connect becomes the master"
         ),
         _ => {}
@@ -208,8 +236,7 @@ async fn bind(listen: &str) -> tokio::net::TcpListener {
 }
 
 fn acceptor(dir: &Path) -> tokio_rustls::TlsAcceptor {
-    #[allow(deprecated)] // same provider choice as kube::tls_connector
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let (certs, key) = load_or_create_cert(dir);
     let cfg = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
@@ -225,7 +252,7 @@ async fn serve(
     nets: Vec<Net>,
     tls: tokio_rustls::TlsAcceptor,
     sock: String,
-    pin: PathBuf,
+    pin: Arc<Pin>,
 ) {
     loop {
         let (tcp, peer) = match l.accept().await {
@@ -249,13 +276,16 @@ async fn serve(
                 Some([c, ..]) => fingerprint(c),
                 _ => return,
             };
-            if !check_pin(&pin, &fp) {
+            if !pin.check(&fp) {
                 eprintln!("agent: refused {peer}: not the pinned master");
                 return;
             }
             // Raw byte splice: exec, attach and log streams work as on the socket itself.
-            if let Ok(mut docker) = tokio::net::UnixStream::connect(&sock).await {
-                let _ = tokio::io::copy_bidirectional(&mut stream, &mut docker).await;
+            match tokio::net::UnixStream::connect(&sock).await {
+                Ok(mut docker) => {
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut docker).await;
+                }
+                Err(e) => eprintln!("agent: cannot connect to {sock}: {e}"),
             }
         });
     }
@@ -291,13 +321,29 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_normalization() {
+        let raw = "4A:C9:E3:DC:37:BA:63:6C:2E:5A:2B:46:B4:81:D3:5C:05:89:94:C9:C2:2F:9D:55:F5:D9:15:C4:01:86:01:A5";
+        let want = "4ac9e3dc37ba636c2e5a2b46b481d35c058994c9c22f9d55f5d915c4018601a5";
+        assert_eq!(normalize_fingerprint(raw).unwrap(), want);
+        assert_eq!(
+            normalize_fingerprint(&format!("sha256:{raw}")).unwrap(),
+            want
+        );
+        assert!(normalize_fingerprint("short").is_err());
+        assert!(normalize_fingerprint(&format!("{}z", &want[..63])).is_err());
+    }
+
+    #[test]
     fn first_master_is_pinned() {
         let d = std::env::temp_dir().join(format!("pin-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
-        let f = d.join("master.pin");
-        assert!(check_pin(&f, "aa"));
-        assert!(check_pin(&f, "aa"));
-        assert!(!check_pin(&f, "bb"));
+        let pin = Pin::load(d.join("master.pin"));
+        assert!(pin.check("aa"));
+        assert!(pin.check("aa"));
+        assert!(!pin.check("bb"));
+        let reloaded = Pin::load(d.join("master.pin"));
+        assert!(reloaded.check("aa"));
+        assert!(!reloaded.check("bb"));
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -324,13 +370,8 @@ mod tests {
         let nets = parse_nets("127.0.0.0/8").unwrap();
         let tls = acceptor(&d);
         let ca = std::fs::read(d.join("agent-cert.pem")).unwrap();
-        tokio::spawn(serve(
-            l,
-            nets,
-            tls,
-            sock.to_string_lossy().into(),
-            d.join("master.pin"),
-        ));
+        let pin = Arc::new(Pin::load(d.join("master.pin")));
+        tokio::spawn(serve(l, nets, tls, sock.to_string_lossy().into(), pin));
         let client = |name: &str| {
             let ck = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
             crate::kube::tls_connector(&crate::kube::Creds {

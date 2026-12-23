@@ -107,19 +107,25 @@ async fn create(
     if name_taken(&conn, name, 0)? {
         return Err(taken());
     }
-    for l in &p.leaders {
+    let mut leaders = p.leaders;
+    leaders.sort_unstable();
+    leaders.dedup();
+    for l in &leaders {
         db::get(&conn, users::BUCKET, *l)?
             .ok_or_else(|| bad_request("Invalid team leader identifier"))?;
     }
     let mut t = json!({ "Name": name, "DenyRdockrAccess": false });
-    let id = db::insert(&conn, BUCKET, &mut t)?;
-    for l in p.leaders {
-        db::insert(
-            &conn,
-            MEMBERSHIPS,
-            &mut json!({"UserID": l, "TeamID": id, "Role": TEAM_LEADER}),
-        )?;
-    }
+    db::tx(&conn, |conn| {
+        let id = db::insert(conn, BUCKET, &mut t)?;
+        for l in leaders {
+            db::insert(
+                conn,
+                MEMBERSHIPS,
+                &mut json!({"UserID": l, "TeamID": id, "Role": TEAM_LEADER}),
+            )?;
+        }
+        Ok(())
+    })?;
     Ok(Json(t))
 }
 
@@ -165,11 +171,17 @@ async fn remove(
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     require_admin(&c)?;
-    let conn = s.db.lock().unwrap();
-    if !db::delete(&conn, BUCKET, id)? {
+    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+    let deleted = db::tx(&conn, |conn| {
+        if !db::delete(conn, BUCKET, id)? {
+            return Ok(false);
+        }
+        access::purge_principal(conn, access::Principal::Team(id))?;
+        Ok(true)
+    })?;
+    if !deleted {
         return Err(team_not_found());
     }
-    access::purge_principal(&conn, access::Principal::Team(id))?;
     drop(conn);
     super::kube_access::reconcile(&s, None, None);
     Ok(StatusCode::NO_CONTENT)

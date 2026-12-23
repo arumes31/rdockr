@@ -99,8 +99,8 @@ Swarm and Kubernetes environments.
       caller, so a non-admin acts as its own service account; never a cluster credential).
       Drain leaves the agent pods out
       (`--pod-selector` negating the agent deployment's labels), evicts them last and waits up to
-      3 minutes for the agent to run elsewhere. Service `TargetPort` is sent as a string
-      (a numeric one fails with the API server's error).
+      3 minutes for the agent to run elsewhere. Service `TargetPort` accepts a string in the API
+      payload and emits a JSON integer for numeric strings or a string for named ports.
       Shortcuts: every non-admin user is reconciled on any access change; drain's
       `--pod-selector` also skips non-agent pods that share one of the agent's labels; the
       kubeconfig has no `insecure-skip-tls-verify` (rdockr has no TLS certificate of its own).

@@ -8,7 +8,7 @@ const assets = process.env.ASSETS ?? fileURLToPath(new URL('..', import.meta.url
 const browser = await chromium.launch();
 const page = await browser.newPage({ viewport: { width: 1280, height: 640 }, reducedMotion: 'reduce' });
 const banner = readFileSync(`${assets}banner-dark.svg`, 'utf8');
-await page.setContent(`<body style="margin:0;background:#14161b;display:grid;place-items:center;height:640px">${banner}</body>`);
+await page.setContent(`<body style="margin:0;background:#111a15;display:grid;place-items:center;height:640px">${banner}</body>`);
 await page.screenshot({ path: `${assets}../social-preview.png` });
 for (const name of process.argv.slice(2)) {
   await page.setContent(`<body style="margin:0">${readFileSync(`${assets}${name}`, 'utf8')}</body>`);

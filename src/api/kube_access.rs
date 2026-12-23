@@ -40,16 +40,19 @@ fn cache() -> &'static Cache {
     C.get_or_init(Default::default)
 }
 
-/// Serialises service account setup: parallel first requests would race on the shared
-/// bindings' resourceVersion.
-fn setup_lock() -> &'static tokio::sync::Mutex<()> {
-    static L: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    L.get_or_init(Default::default)
+/// Per-endpoint lock serializing service account setup so one slow cluster never blocks others.
+fn setup_lock(id: i64) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    static L: OnceLock<Mutex<HashMap<i64, std::sync::Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let map = L.get_or_init(Default::default);
+    let mut m = map.lock().unwrap_or_else(|e| e.into_inner());
+    m.retain(|_, l| std::sync::Arc::strong_count(l) > 1);
+    m.entry(id).or_default().clone()
 }
 
 /// Drops every cached token and namespace set, so the next request re-reads them.
 pub fn forget() {
-    cache().lock().unwrap().clear();
+    cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 pub fn sa_name(instance: &str, user: i64) -> String {
@@ -71,16 +74,31 @@ pub async fn cluster_for(s: &AppState, c: &Claims, id: i64) -> ApiResult<Cluster
             namespaces: None,
         });
     }
-    let hit = cache().lock().unwrap().get(&(id, c.id)).cloned();
-    let _guard = match hit {
-        Some(_) => None,
-        None => Some(setup_lock().lock().await),
+    let hit = cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(id, c.id))
+        .cloned();
+    let lock = if hit.is_none() {
+        Some(setup_lock(id))
+    } else {
+        None
     };
-    let hit = hit.or_else(|| cache().lock().unwrap().get(&(id, c.id)).cloned());
+    let _guard = match &lock {
+        Some(l) => Some(l.lock().await),
+        None => None,
+    };
+    let hit = hit.or_else(|| {
+        cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(id, c.id))
+            .cloned()
+    });
     let (token, namespaces) = match hit {
         Some(v) => v,
         None => {
-            let teams = access::team_ids(&s.db.lock().unwrap(), c.id)?;
+            let teams = access::team_ids(&s.db.lock().unwrap_or_else(|e| e.into_inner()), c.id)?;
             let v = setup_user(&admin, &s.instance_id, c.id, &teams, restrict_default(&e))
                 .await
                 .map_err(|e| {
@@ -90,7 +108,10 @@ pub async fn cluster_for(s: &AppState, c: &Claims, id: i64) -> ApiResult<Cluster
                         &e.to_string(),
                     )
                 })?;
-            cache().lock().unwrap().insert((id, c.id), v.clone());
+            cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((id, c.id), v.clone());
             v
         }
     };
@@ -107,14 +128,18 @@ pub async fn cluster_for(s: &AppState, c: &Claims, id: i64) -> ApiResult<Cluster
 /// shortcut: every non-admin user is reconciled, not only the ones the change affects; fine for
 /// small user counts.
 pub async fn refresh(s: &AppState, id: i64) -> Result<(), BoxError> {
-    let _guard = setup_lock().lock().await;
-    cache().lock().unwrap().retain(|k, _| k.0 != id);
+    let lock = setup_lock(id);
+    let _guard = lock.lock().await;
+    cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|k, _| k.0 != id);
     let e = endpoints::load(s, id).map_err(|e| e.details)?;
     let admin = super::kubernetes::cluster_of(s, id)
         .await
         .map_err(|e| e.details)?;
-    let (users, teams_with_access) = {
-        let conn = s.db.lock().unwrap();
+    let (mut users, teams_with_access) = {
+        let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
         let mut users = vec![];
         for u in db::list(&conn, super::users::BUCKET)? {
             let Some(uid) = u["Id"].as_i64().filter(|_| u["Role"] != 1) else {
@@ -133,6 +158,8 @@ pub async fn refresh(s: &AppState, id: i64) -> Result<(), BoxError> {
     if prune_policies(&mut p, &with_access, &teams_with_access) {
         put_policies(&admin, &p).await?;
     }
+    // Revoke access before reconciling remaining users so timeouts never leave revoked users active.
+    users.sort_by_key(|u| u.2);
     for (u, teams, has) in users {
         let r = if has {
             setup_user(&admin, &s.instance_id, u, &teams, restrict_default(&e))
@@ -205,9 +232,16 @@ pub async fn remove_bindings(
 }
 
 /// Re-applies the bindings of every Kubernetes environment in the background, after access
-/// policies or team memberships changed. `deleted` users also lose their service account.
-/// `only` limits it to one environment (that environment's access policies changed).
+/// policies or team memberships changed. Evicts cache synchronously first so stale reads stop
+/// immediately even before the async reconcile finishes.
 pub fn reconcile(s: &AppState, deleted: Option<i64>, only: Option<i64>) {
+    match only {
+        Some(id) => cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| k.0 != id),
+        None => forget(),
+    }
     let s = s.clone();
     tokio::spawn(async move {
         let ids: Vec<i64> = match db::list(&s.db.lock().unwrap(), endpoints::BUCKET) {
@@ -282,12 +316,26 @@ pub fn register_shell(id: i64, user: i64) -> Option<std::sync::Arc<tokio::sync::
 fn close_shells(id: i64, user: i64) {
     for w in shells()
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .remove(&(id, user))
         .unwrap_or_default()
     {
         if let Some(n) = w.upgrade() {
             n.notify_one();
+        }
+    }
+}
+
+/// Closes all open kubectl shells and pod consoles for `user` across every environment (used on
+/// administrator demotion).
+pub fn close_shells_for_user(user: i64) {
+    let mut all = shells().lock().unwrap_or_else(|e| e.into_inner());
+    let keys: Vec<(i64, i64)> = all.keys().copied().filter(|&(_, u)| u == user).collect();
+    for k in keys {
+        for w in all.remove(&k).unwrap_or_default() {
+            if let Some(n) = w.upgrade() {
+                n.notify_one();
+            }
         }
     }
 }
@@ -339,14 +387,18 @@ pub async fn policies(admin: &kube::Target) -> Result<Value, BoxError> {
         .unwrap_or_else(|| json!({})))
 }
 
-/// Drops the namespace's access policies, then re-applies the users' bindings.
+/// Drops the namespace's access policies under the per-endpoint lock, then re-applies bindings.
 pub async fn drop_namespace(s: &AppState, id: i64, ns: &str) -> Result<(), BoxError> {
-    let admin = super::kubernetes::cluster_of(s, id)
-        .await
-        .map_err(|e| e.details)?;
-    let mut p = policies(&admin).await?;
-    if p.as_object_mut().and_then(|o| o.remove(ns)).is_some() {
-        put_policies(&admin, &p).await?;
+    {
+        let lock = setup_lock(id);
+        let _guard = lock.lock().await;
+        let admin = super::kubernetes::cluster_of(s, id)
+            .await
+            .map_err(|e| e.details)?;
+        let mut p = policies(&admin).await?;
+        if p.as_object_mut().and_then(|o| o.remove(ns)).is_some() {
+            put_policies(&admin, &p).await?;
+        }
     }
     refresh(s, id).await
 }
@@ -505,7 +557,7 @@ fn user_cluster_role() -> Value {
         "metadata": {"name": USER_CR},
         "rules": [
             {"verbs": ["list", "get"], "resources": ["namespaces", "nodes"], "apiGroups": [""]},
-            {"verbs": ["list"], "resources": ["storageclasses"], "apiGroups": ["storage.k8s.io"]},
+            {"verbs": ["list", "get"], "resources": ["storageclasses"], "apiGroups": ["storage.k8s.io"]},
             {"verbs": ["list", "get"], "resources": ["namespaces", "nodes"], "apiGroups": ["metrics.k8s.io"]},
             {"verbs": ["list"], "resources": ["ingressclasses"], "apiGroups": ["networking.k8s.io"]},
         ],
