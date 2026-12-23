@@ -49,6 +49,7 @@ pub fn router(state: AppState, public_dir: &str) -> Router {
     let authed = Router::new()
         .merge(users::routes())
         .merge(endpoints::routes())
+        .merge(edge::credential_routes())
         .merge(docker::routes())
         .merge(swarm::routes())
         .merge(extauth::routes())

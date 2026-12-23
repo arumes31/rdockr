@@ -336,6 +336,12 @@ async fn update(
         if !v.is_boolean() {
             return Err(bad_request("Invalid UserTrusted"));
         }
+        let edge = [super::edge::EDGE_DOCKER, super::edge::EDGE_KUBE]
+            .contains(&e["Type"].as_i64().unwrap_or(0));
+        // Trust confirms a known device, so one must have checked in first.
+        if edge && *v == true && e["EdgeID"].as_str().unwrap_or("").is_empty() {
+            return Err(bad_request("No Edge agent has checked in yet"));
+        }
         e["UserTrusted"] = v.clone();
     }
     db::put(&conn, BUCKET, id, &e)?;
@@ -356,7 +362,17 @@ async fn remove(
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     require_admin(&c)?;
-    if db::delete(&s.db.lock().unwrap(), BUCKET, id)? {
+    let removed = {
+        let mut conn = s.db.lock().unwrap();
+        let tx = conn.transaction()?;
+        let removed = db::delete(&tx, BUCKET, id)?;
+        if removed {
+            db::delete(&tx, super::edge::CREDENTIALS, id)?;
+        }
+        tx.commit()?;
+        removed
+    };
+    if removed {
         let _ = std::fs::remove_dir_all(tls_dir(id));
         crate::tunnel::close(id);
         Ok(StatusCode::NO_CONTENT)

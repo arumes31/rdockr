@@ -1,14 +1,14 @@
 //! Edge environments: creation with an Edge key, and the agent's status poll
-//! `GET /api/endpoints/{id}/edge/status` (no login; the agent is identified by its Edge ID).
+//! `GET /api/endpoints/{id}/edge/status` uses a dedicated per-environment credential.
 //! The poll answers `REQUIRED` while a reverse tunnel is wanted (see `crate::tunnel`).
-use super::{ApiResult, bad_request, endpoints, err, now_secs};
+use super::{ApiResult, Claims, bad_request, endpoints, err, now_secs, require_admin};
 use crate::{AppState, db};
 use axum::{
-    Router,
+    Extension, Json, Router,
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use base64::Engine;
 use serde_json::{Value, json};
@@ -19,9 +19,78 @@ pub const EDGE_KUBE: i64 = 7;
 const TUNNEL_PORT: u16 = crate::tunnel::PORT;
 /// Default `EdgeAgentCheckinInterval` setting, in seconds.
 const DEFAULT_CHECKIN: i64 = 5;
+pub(super) const CREDENTIALS: &str = "edge_credentials";
+const CREDENTIAL_BYTES: usize = 64; // two simple UUID v4 strings
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/api/endpoints/{id}/edge/status", get(status))
+}
+
+/// Issuance is authenticated independently of the agent's polling route.
+pub fn credential_routes() -> Router<AppState> {
+    Router::new().route(
+        "/api/endpoints/{id}/edge/credential",
+        post(rotate_credential),
+    )
+}
+
+fn credential_hash(token: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn matches_credential(conn: &db::Db, id: i64, token: &str) -> ApiResult<bool> {
+    if token.len() != CREDENTIAL_BYTES || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(false);
+    }
+    let Some(value) = db::get(conn, CREDENTIALS, id)? else {
+        return Ok(false);
+    };
+    let Some(digest) = value.as_str() else {
+        return Ok(false);
+    };
+    Ok(super::auth::constant_time_eq(
+        digest.as_bytes(),
+        credential_hash(token).as_bytes(),
+    ))
+}
+
+async fn rotate_credential(
+    State(s): State<AppState>,
+    Extension(c): Extension<Claims>,
+    Path(id): Path<i64>,
+) -> ApiResult<Response> {
+    require_admin(&c)?;
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple(),
+    );
+    {
+        let mut conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let mut e = db::get(&tx, endpoints::BUCKET, id)?
+            .filter(|e| e["Type"] == EDGE_DOCKER || e["Type"] == EDGE_KUBE)
+            .ok_or_else(|| endpoints::endpoint_not_found(id))?;
+        // A rotation revokes both the previous credential and the existing device binding.
+        e["EdgeID"] = "".into();
+        e["UserTrusted"] = false.into();
+        e["Heartbeat"] = false.into();
+        e["LastCheckInDate"] = 0.into();
+        e["Agent"] = json!({});
+        db::put(&tx, endpoints::BUCKET, id, &e)?;
+        db::put(&tx, CREDENTIALS, id, &json!(credential_hash(&token)))?;
+        tx.commit()?;
+    }
+    crate::tunnel::close(id);
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"Credential": token})),
+    )
+        .into_response())
 }
 
 /// The host of the rdockr URL, without port.
@@ -30,6 +99,9 @@ fn edge_host(rdockr_url: &str) -> ApiResult<String> {
         .trim()
         .parse()
         .map_err(|_| bad_request("Unable to parse host"))?;
+    if uri.scheme_str() != Some("https") {
+        return Err(bad_request("Edge agents require an HTTPS server URL"));
+    }
     let host = uri.host().unwrap_or("").trim_matches(['[', ']']);
     match host {
         "" => Err(bad_request("hostname cannot be empty")),
@@ -72,8 +144,7 @@ pub fn create(
     e["ContainerEngine"] = engine.into();
     e["EdgeCheckinInterval"] = checkin.into();
     e["EdgeID"] = "".into();
-    // An admin must trust the device (PUT UserTrusted) before a tunnel opens: the first poll
-    // binds whichever agent claims the Edge ID.
+    // An admin must provision a credential, then explicitly trust the bound device.
     e["UserTrusted"] = false.into();
     let id = db::insert(conn, endpoints::BUCKET, &mut e)?;
     e["EdgeKey"] = edge_key(rdockr_url, &host, id).into();
@@ -109,13 +180,17 @@ async fn status(
     if orig_type != EDGE_DOCKER && orig_type != EDGE_KUBE {
         return Err(untrusted());
     }
-    if edge_id.is_empty() {
+    let token = h
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if edge_id.is_empty() || !matches_credential(&conn, id, token)? {
         return Err(untrusted());
     }
-    let was_unbound = e["EdgeID"].as_str().unwrap_or("").is_empty();
     let mut dirty = false;
     match e["EdgeID"].as_str().unwrap_or("") {
-        // The first poll binds the environment to this agent.
+        // Only the first authenticated poll binds the environment to this agent.
         "" => {
             if edge_id.contains(['/', '\\'])
                 || edge_id == "."
@@ -145,12 +220,12 @@ async fn status(
             ));
         }
     };
-    if !was_unbound && plat_type != orig_type {
-        return Err(untrusted());
-    }
     if plat_type != orig_type {
-        e["Type"] = plat_type.into();
-        dirty = true;
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "agent platform header is not valid",
+            "agent platform header must match the configured environment",
+        ));
     }
     let raw_ver = hv("Rdockr-Agent");
     let ver: String = raw_ver.chars().take(64).collect();
@@ -173,8 +248,13 @@ async fn status(
         .as_i64()
         .filter(|&i| i > 0)
         .unwrap_or(default_checkin);
+    let trusted = e["UserTrusted"] == true;
     drop(conn);
-    let (status, port, credentials) = crate::tunnel::status(id);
+    let (status, port, credentials) = if trusted {
+        crate::tunnel::status(id)
+    } else {
+        ("IDLE", 0, String::new())
+    };
     let body = json!({
         "status": status, "port": port, "schedules": [], "checkin": checkin,
         "credentials": credentials, "stacks": [],
@@ -182,12 +262,20 @@ async fn status(
     .to_string();
     let etag = format!("{:x}", fnv32a(body.as_bytes()));
     if hv("If-None-Match").split(',').any(|t| t.trim() == etag) {
-        return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response());
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, "no-store".into()),
+            ],
+        )
+            .into_response());
     }
     Ok((
         [
             (header::ETAG, etag),
             (header::CONTENT_TYPE, "application/json".into()),
+            (header::CACHE_CONTROL, "no-store".into()),
         ],
         body,
     )
@@ -222,7 +310,7 @@ mod tests {
         let e = create(
             &st.db.lock().unwrap(),
             "edge",
-            "http://rdockr:9000",
+            "https://rdockr:9000",
             "docker",
             0,
         )
@@ -230,8 +318,41 @@ mod tests {
         assert_eq!((e["Id"].as_i64(), &e["Type"]), (Some(2), &json!(4)));
         assert_eq!(e["URL"], "rdockr");
         assert_eq!(e["UserTrusted"], false);
+        let (denied, _) = call_h(
+            &app,
+            "GET",
+            "/api/endpoints/2/edge/status",
+            &[
+                ("X-RdockrAgent-EdgeID", "not-enrolled"),
+                ("Rdockr-Agent-Platform", "1"),
+            ],
+            json!(null),
+        )
+        .await;
+        assert_eq!(denied, StatusCode::FORBIDDEN);
+        // Nothing is bound yet, so there is no device to trust.
+        let (code, _) = call(
+            &app,
+            "PUT",
+            "/api/endpoints/2",
+            Some(&jwt),
+            json!({"UserTrusted": true}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        let (code, issued) = call(
+            &app,
+            "POST",
+            "/api/endpoints/2/edge/credential",
+            Some(&jwt),
+            json!(null),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        let credential = issued["Credential"].as_str().unwrap().to_string();
         let poll = |id: &'static str, plat: &'static str| {
             let app = app.clone();
+            let auth = format!("Bearer {credential}");
             async move {
                 call_h(
                     &app,
@@ -239,6 +360,7 @@ mod tests {
                     "/api/endpoints/2/edge/status",
                     &[
                         ("X-RdockrAgent-EdgeID", id),
+                        ("authorization", auth.as_str()),
                         ("Rdockr-Agent-Platform", plat),
                         ("Rdockr-Agent", "1.0.0"),
                     ],
@@ -249,6 +371,7 @@ mod tests {
         };
         assert_eq!(poll("", "1").await.0, StatusCode::FORBIDDEN);
         assert_eq!(poll("a1", "9").await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(poll("a1", "2").await.0, StatusCode::BAD_REQUEST);
         let (code, v) = poll("a1", "1").await;
         assert_eq!(code, StatusCode::OK);
         assert_eq!(
@@ -298,6 +421,20 @@ mod tests {
         )
         .await;
         assert_ne!(poll("a1", "1").await.1["credentials"], "");
+        // Rotating invalidates the previously enrolled credential and closes the tunnel.
+        let (code, newer) = call(
+            &app,
+            "POST",
+            "/api/endpoints/2/edge/credential",
+            Some(&jwt),
+            json!(null),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(newer["Credential"].as_str().unwrap() != credential);
+        assert_eq!(poll("a1", "1").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(get()["UserTrusted"], false);
+        assert_eq!(crate::tunnel::status(2).0, "IDLE");
         // Deleting the environment drops its tunnel.
         let (code, _) = call(&app, "DELETE", "/api/endpoints/2", Some(&jwt), json!(null)).await;
         assert_eq!(code, StatusCode::NO_CONTENT);
