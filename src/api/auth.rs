@@ -1,4 +1,6 @@
-use super::{ApiResult, Claims, bad_request, err, internal, now_secs, settings, users};
+use super::{
+    ApiResult, Claims, bad_request, cookie_value, err, internal, now_secs, settings, users,
+};
 use crate::AppState;
 use crate::db;
 use axum::{
@@ -12,9 +14,21 @@ use axum::{
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use tokio::sync::Semaphore;
 
 pub const COOKIE: &str = "rdockr_api_key";
 pub const SETUP_TOKEN_HEADER: &str = "X-Setup-Token";
+const MAX_REVOKED: usize = 50_000;
+const MAX_RATE_KEYS: usize = 10_000;
+const LOGIN_WINDOW_SECS: u64 = 60;
+const LOGIN_MAX_FAILS: usize = 20;
+const AUDIT_FAIL_INTERVAL_SECS: u64 = 10;
+
+static BCRYPT_PERMITS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(8));
+static FAIL_LIMITER: LazyLock<Mutex<HashMap<String, Vec<u64>>>> = LazyLock::new(Default::default);
+static AUDIT_FAIL_AT: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Default::default);
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -33,7 +47,7 @@ pub struct Credentials {
 }
 
 async fn admin_check(State(s): State<AppState>) -> ApiResult<StatusCode> {
-    if users::admin_exists(&s.db.lock().unwrap())? {
+    if users::admin_exists(&s.db.lock().unwrap_or_else(|e| e.into_inner()))? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(err(
@@ -44,8 +58,15 @@ async fn admin_check(State(s): State<AppState>) -> ApiResult<StatusCode> {
     }
 }
 
-/// bcrypt is slow: run it off the async runtime.
+/// bcrypt is slow: run it off the async runtime behind a concurrency cap.
 pub async fn hash_password(p: &str) -> ApiResult<String> {
+    if p.len() > 72 {
+        return Err(bad_request("Password must be at most 72 bytes"));
+    }
+    let _permit = BCRYPT_PERMITS
+        .acquire()
+        .await
+        .map_err(|_| err(StatusCode::TOO_MANY_REQUESTS, "Too many requests", "Busy"))?;
     let p = p.to_string();
     tokio::task::spawn_blocking(move || bcrypt::hash(p, bcrypt::DEFAULT_COST))
         .await
@@ -53,16 +74,26 @@ pub async fn hash_password(p: &str) -> ApiResult<String> {
         .map_err(internal)
 }
 
-/// `bcrypt::verify` off the async runtime; any error counts as a mismatch.
+/// `bcrypt::verify` off the async runtime behind a concurrency cap; any error counts as a mismatch.
 pub async fn verify_password(p: &str, hash: &str) -> bool {
+    if hash.is_empty() || p.len() > 72 {
+        return false;
+    }
+    let Ok(_permit) = BCRYPT_PERMITS.acquire().await else {
+        return false;
+    };
     let (p, hash) = (p.to_string(), hash.to_string());
     tokio::task::spawn_blocking(move || bcrypt::verify(p, &hash).unwrap_or(false))
         .await
         .unwrap_or(false)
 }
 
-/// Checks `p` against the configured `InternalAuthSettings.RequiredPasswordLength`.
+/// Checks `p` against the configured `InternalAuthSettings.RequiredPasswordLength` and bcrypt's
+/// 72-byte limit.
 pub fn check_password_rules(c: &db::Db, p: &str) -> ApiResult<()> {
+    if p.len() > 72 {
+        return Err(bad_request("Password must be at most 72 bytes"));
+    }
     if p.chars().count() < settings::required_password_length(c)? {
         return Err(bad_request(
             "Password does not meet the minimum length requirement",
@@ -96,12 +127,10 @@ async fn admin_init(
 ) -> ApiResult<Json<Value>> {
     check_setup_token(&s, &headers)?;
     let name = c.username.trim();
-    if name.is_empty() {
-        return Err(bad_request("Invalid username"));
-    }
-    check_password_rules(&s.db.lock().unwrap(), &c.password)?;
+    users::check_username(name)?;
+    check_password_rules(&s.db.lock().unwrap_or_else(|e| e.into_inner()), &c.password)?;
     let hash = hash_password(&c.password).await?;
-    let conn = s.db.lock().unwrap();
+    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
     // Checked under the same lock as the insert, so two racing inits cannot both win.
     if users::admin_exists(&conn)? {
         return Err(err(
@@ -111,6 +140,8 @@ async fn admin_init(
         ));
     }
     let user = users::create(&conn, name, &hash, 1)?;
+    drop(conn);
+    super::activity::record(&s, name, "admin init", "/api/users/admin/init", 200);
     Ok(Json(users::public(user)))
 }
 
@@ -118,16 +149,20 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-pub fn issue_token(s: &AppState, user: &Value) -> ApiResult<String> {
+pub fn issue_token_with_ttl(
+    s: &AppState,
+    user: &Value,
+    secs: u64,
+    scope: &str,
+) -> ApiResult<String> {
     let now = now_secs();
-    let secs = settings::session_secs(&s.db.lock().unwrap())?;
     let claims = Claims {
         id: user["Id"].as_i64().unwrap_or_default(),
         username: user["Username"].as_str().unwrap_or_default().into(),
         role: user["Role"].as_i64().unwrap_or(2),
-        scope: "default".into(),
+        scope: scope.into(),
         force_change_password: false,
-        exp: now + secs,
+        exp: now.saturating_add(secs),
         iat: now,
         jti: uuid::Uuid::new_v4().to_string(),
         token_gen: user["TokenGen"].as_u64().unwrap_or(0),
@@ -137,26 +172,121 @@ pub fn issue_token(s: &AppState, user: &Value) -> ApiResult<String> {
         .map_err(internal)
 }
 
-/// `"; Secure"` when ForceSecureCookies is on, else empty.
-pub fn secure_flag(conn: &db::Db) -> ApiResult<&'static str> {
-    let secure = settings::load(conn)?["ForceSecureCookies"] == true;
-    Ok(if secure { "; Secure" } else { "" })
+#[cfg(test)]
+pub fn issue_token(s: &AppState, user: &Value) -> ApiResult<String> {
+    let st = settings::load(&s.db.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let secs = settings::session_secs_from(&st);
+    issue_token_with_ttl(s, user, secs, "default")
 }
 
+/// `"; Secure"` when ForceSecureCookies is on, else empty.
+pub fn secure_flag_from(st: &Value) -> &'static str {
+    if st["ForceSecureCookies"] == true {
+        "; Secure"
+    } else {
+        ""
+    }
+}
+
+pub fn secure_flag(conn: &db::Db) -> ApiResult<&'static str> {
+    Ok(secure_flag_from(&settings::load(conn)?))
+}
+
+pub fn session_cookie_with_flag(jwt: &str, secs: u64, flag: &str) -> String {
+    format!("{COOKIE}={jwt}; Path=/; HttpOnly; SameSite=Strict; Max-Age={secs}{flag}")
+}
+
+#[cfg(test)]
 pub fn session_cookie(conn: &db::Db, jwt: &str, secs: u64) -> ApiResult<String> {
-    let flag = secure_flag(conn)?;
-    Ok(format!(
-        "{COOKIE}={jwt}; Path=/; HttpOnly; SameSite=Strict; Max-Age={secs}{flag}"
-    ))
+    Ok(session_cookie_with_flag(jwt, secs, secure_flag(conn)?))
+}
+
+fn login_key(instance_id: &str, username: &str) -> String {
+    format!("{instance_id}\0{}", username.to_ascii_lowercase())
+}
+
+fn rate_limited(instance_id: &str, username: &str, now: u64) -> bool {
+    let key = login_key(instance_id, username);
+    let m = FAIL_LIMITER.lock().unwrap_or_else(|e| e.into_inner());
+    m.get(&key).is_some_and(|ts| {
+        ts.iter()
+            .filter(|&&t| now.saturating_sub(t) < LOGIN_WINDOW_SECS)
+            .count()
+            >= LOGIN_MAX_FAILS
+    })
+}
+
+fn record_login_failure(instance_id: &str, username: &str, now: u64) {
+    let key = login_key(instance_id, username);
+    let mut m = FAIL_LIMITER.lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() >= MAX_RATE_KEYS {
+        m.retain(|_, ts| {
+            ts.iter()
+                .any(|&t| now.saturating_sub(t) < LOGIN_WINDOW_SECS)
+        });
+        if m.len() >= MAX_RATE_KEYS {
+            m.clear();
+        }
+    }
+    let list = m.entry(key).or_default();
+    list.retain(|&t| now.saturating_sub(t) < LOGIN_WINDOW_SECS);
+    list.push(now);
+}
+
+fn clear_login_failures(instance_id: &str, username: &str) {
+    let key = login_key(instance_id, username);
+    FAIL_LIMITER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+}
+
+fn should_audit_login_failure(instance_id: &str, username: &str, now: u64) -> bool {
+    let key = login_key(instance_id, username);
+    let mut m = AUDIT_FAIL_AT.lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() >= MAX_RATE_KEYS {
+        m.retain(|_, &mut t| now.saturating_sub(t) < AUDIT_FAIL_INTERVAL_SECS);
+        if m.len() >= MAX_RATE_KEYS {
+            m.clear();
+        }
+    }
+    match m.get(&key) {
+        Some(&last) if now.saturating_sub(last) < AUDIT_FAIL_INTERVAL_SECS => false,
+        _ => {
+            m.insert(key, now);
+            true
+        }
+    }
 }
 
 async fn login(State(s): State<AppState>, Json(c): Json<Credentials>) -> ApiResult<Response> {
+    let now = now_secs();
+    if rate_limited(&s.instance_id, &c.username, now) {
+        return Err(err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many failed login attempts",
+            "Try again later",
+        ));
+    }
     let res = login_inner(&s, &c).await;
-    let (action, status) = match &res {
-        Ok(r) => ("login", r.status().as_u16()),
-        Err(e) => ("login failed", e.status.as_u16()),
-    };
-    super::activity::record(&s, &c.username, action, "/api/auth", status);
+    match &res {
+        Ok(r) => {
+            clear_login_failures(&s.instance_id, &c.username);
+            super::activity::record(&s, &c.username, "login", "/api/auth", r.status().as_u16());
+        }
+        Err(e) => {
+            record_login_failure(&s.instance_id, &c.username, now);
+            if should_audit_login_failure(&s.instance_id, &c.username, now) {
+                super::activity::record(
+                    &s,
+                    &c.username,
+                    "login failed",
+                    "/api/auth",
+                    e.status.as_u16(),
+                );
+            }
+        }
+    }
     res
 }
 
@@ -168,52 +298,62 @@ async fn login_inner(s: &AppState, c: &Credentials) -> ApiResult<Response> {
             "Unauthorized",
         )
     };
-    let (user, settings) = {
-        let conn = s.db.lock().unwrap();
-        (
-            users::by_name(&conn, &c.username)?,
-            super::extauth::settings(&conn)?,
-        )
+    let (user, st) = {
+        let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        (users::by_name(&conn, &c.username)?, settings::load(&conn)?)
     };
-    // The initial admin (id 1) always logs in internally, whatever the method.
-    let internal =
-        super::extauth::auth_method(&settings) == 1 || user.as_ref().is_some_and(|u| u["Id"] == 1);
+    // Local-password administrators keep internal break-glass login; demoted users do not.
+    let internal = super::extauth::auth_method(&st) == 1
+        || user
+            .as_ref()
+            .is_some_and(|u| u["Role"] == 1 && !u["Password"].as_str().unwrap_or("").is_empty());
     let user = if internal {
-        // Unknown users still pay for a bcrypt check, so timing does not reveal usernames.
+        // Unknown or passwordless users still pay for a bcrypt check to avoid timing oracles.
         static DUMMY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
             bcrypt::hash("rdockr-dummy", bcrypt::DEFAULT_COST).unwrap_or_default()
         });
-        let hash = user.as_ref().map_or(DUMMY.as_str(), |u| {
-            u["Password"].as_str().unwrap_or_default()
-        });
-        let ok = verify_password(&c.password, hash).await;
+        let stored_hash = user
+            .as_ref()
+            .and_then(|u| u["Password"].as_str())
+            .filter(|h| !h.is_empty())
+            .unwrap_or(DUMMY.as_str());
+        let ok = verify_password(&c.password, stored_hash).await;
         match user {
-            Some(u) if ok => u,
+            Some(u) if ok && !u["Password"].as_str().unwrap_or("").is_empty() => u,
             _ => return Err(bad()),
         }
     } else {
-        super::extauth::external_login(s, &settings, user, &c.username, &c.password).await?
+        super::extauth::external_login(s, &st, user, &c.username, &c.password).await?
     };
-    let jwt = issue_token(s, &user)?;
-    let cookie = {
-        let conn = s.db.lock().unwrap();
-        session_cookie(&conn, &jwt, settings::session_secs(&conn)?)?
-    };
+    let secs = settings::session_secs_from(&st);
+    let flag = secure_flag_from(&st);
+    let jwt = issue_token_with_ttl(s, &user, secs, "default")?;
+    let cookie = session_cookie_with_flag(&jwt, secs, flag);
     Ok(([(header::SET_COOKIE, cookie)], Json(json!({ "jwt": jwt }))).into_response())
 }
 
 async fn logout(State(s): State<AppState>, headers: HeaderMap) -> Response {
     // Revoke the token server-side too, so a copied token stops working at logout.
-    if let Some(c) = decode(&s, &headers) {
+    if let Some(c) = decode_headers(&s, &headers) {
         super::activity::record(&s, &c.username, "logout", "/api/auth/logout", 204);
-        let mut r = s.revoked.lock().unwrap();
-        // Expired tokens fail validation anyway, so their ids can go once past the leeway.
+        let mut r = s.revoked.lock().unwrap_or_else(|e| e.into_inner());
         let now = now_secs();
         let leeway = Validation::new(Algorithm::HS384).leeway;
         r.retain(|_, exp| exp.saturating_add(leeway) >= now);
+        if r.len() >= MAX_REVOKED {
+            // Drop the soonest-expiring entry rather than letting RAM grow unboundedly.
+            if let Some(oldest) = r
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            {
+                r.remove(&oldest);
+            }
+        }
         r.insert(c.jti, c.exp);
     }
-    let cookie = format!("{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
+    let flag = secure_flag(&s.db.lock().unwrap_or_else(|e| e.into_inner())).unwrap_or("");
+    let cookie = format!("{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{flag}");
     ([(header::SET_COOKIE, cookie)], StatusCode::NO_CONTENT).into_response()
 }
 
@@ -225,45 +365,131 @@ fn token_from(headers: &HeaderMap) -> Option<String> {
     {
         return Some(t.to_string());
     }
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .find_map(|kv| {
-            kv.trim()
-                .strip_prefix(COOKIE)
-                .and_then(|r| r.strip_prefix('='))
-                .map(str::to_string)
-        })
+    cookie_value(headers, COOKIE).map(str::to_string)
 }
 
-/// Decodes and validates the request's token, rejecting revoked ones.
-pub fn decode(s: &AppState, headers: &HeaderMap) -> Option<Claims> {
-    let t = token_from(headers)?;
+fn decode_str(s: &AppState, token: &str) -> Option<Claims> {
     let c = DecodingKey::from_secret(&s.secret)
-        .and_then(|k| jsonwebtoken::decode::<Claims>(&t, &k, &Validation::new(Algorithm::HS384)))
+        .and_then(|k| jsonwebtoken::decode::<Claims>(token, &k, &Validation::new(Algorithm::HS384)))
         .ok()?
         .claims;
-    (!s.revoked.lock().unwrap().contains_key(&c.jti)).then_some(c)
+    (!s.revoked
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&c.jti))
+    .then_some(c)
 }
 
-/// `decode` plus the stored user: the role comes from the database, so a demotion or deletion
-/// applies at once, and tokens issued before the last password change are refused.
-pub fn current(s: &AppState, headers: &HeaderMap) -> Option<Claims> {
-    let mut c = decode(s, headers)?;
-    let u = db::get(&s.db.lock().unwrap(), users::BUCKET, c.id).ok()??;
+fn decode_headers(s: &AppState, headers: &HeaderMap) -> Option<Claims> {
+    decode_str(s, &token_from(headers)?)
+}
+
+fn current_from_claims(s: &AppState, mut c: Claims) -> Option<Claims> {
+    let u = db::get(
+        &s.db.lock().unwrap_or_else(|e| e.into_inner()),
+        users::BUCKET,
+        c.id,
+    )
+    .ok()??;
     if c.token_gen != u["TokenGen"].as_u64().unwrap_or(0) {
         return None;
     }
     c.role = u["Role"].as_i64()?;
+    if let Some(name) = u["Username"].as_str() {
+        c.username = name.to_string();
+    }
     Some(c)
 }
 
-/// Middleware: puts the caller's `Claims` into request extensions, or answers 401.
+/// Decodes and refreshes the caller's token from the database so demotions, deletions, renames,
+/// and password changes take effect immediately.
+pub fn current(s: &AppState, headers: &HeaderMap) -> Option<Claims> {
+    current_from_claims(s, decode_headers(s, headers)?)
+}
+
+/// Validates WebSocket auth using DB-checked `current` claims. When authenticating via cookie
+/// (not an explicit `Authorization` header or query `token`), verifies that `Origin` matches
+/// `Host` to block Cross-Site WebSocket Hijacking (CSWSH).
+pub fn ws_claims(
+    s: &AppState,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> ApiResult<Claims> {
+    let (token, from_cookie) = if let Some(t) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    {
+        (t.to_string(), false)
+    } else if let Some(t) = query_token.filter(|t| !t.is_empty()) {
+        (t.to_string(), false)
+    } else if let Some(t) = cookie_value(headers, COOKIE) {
+        (t.to_string(), true)
+    } else {
+        return Err(err(
+            StatusCode::UNAUTHORIZED,
+            "Unauthorized",
+            "A valid authorisation token is missing",
+        ));
+    };
+    if from_cookie && !origin_matches_host(headers) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Invalid origin",
+            "WebSocket origin does not match host",
+        ));
+    }
+    decode_str(s, &token)
+        .and_then(|c| current_from_claims(s, c))
+        .ok_or_else(|| {
+            err(
+                StatusCode::UNAUTHORIZED,
+                "Invalid JWT token",
+                "Unauthorized",
+            )
+        })
+}
+
+fn origin_matches_host(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Ok(uri) = origin.parse::<axum::http::Uri>() else {
+        return false;
+    };
+    let Some(orig_auth) = uri.authority().map(|a| a.as_str()) else {
+        return false;
+    };
+    orig_auth.eq_ignore_ascii_case(host)
+}
+
+fn is_kube_proxy_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/endpoints/") else {
+        return false;
+    };
+    let Some((id, tail)) = rest.split_once('/') else {
+        return false;
+    };
+    !id.is_empty()
+        && id.bytes().all(|b| b.is_ascii_digit())
+        && (tail == "kubernetes" || tail.starts_with("kubernetes/"))
+}
+
+/// Middleware: puts the caller's `Claims` into request extensions, or answers 401/403.
 pub async fn require_auth(State(s): State<AppState>, mut req: Request, next: Next) -> Response {
     match current(&s, req.headers()) {
         Some(c) => {
+            if c.scope == "kubeconfig" && !is_kube_proxy_path(req.uri().path()) {
+                return err(
+                    StatusCode::FORBIDDEN,
+                    "Kubeconfig token is limited to Kubernetes proxy routes",
+                    "Access denied to resource",
+                )
+                .into_response();
+            }
             req.extensions_mut().insert(c);
             next.run(req).await
         }
@@ -303,6 +529,60 @@ mod tests {
         assert!(session_cookie(&conn, "j", 1).unwrap().ends_with("; Secure"));
     }
 
+    #[test]
+    fn ws_claims_checks_origin_and_db_state() {
+        let st = state(None);
+        let u = {
+            let conn = st.db.lock().unwrap();
+            users::create(&conn, "admin", "hash", 1).unwrap()
+        };
+        let jwt = issue_token(&st, &u).unwrap();
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "rdockr.local:9000".parse().unwrap());
+        h.insert(header::COOKIE, format!("{COOKIE}={jwt}").parse().unwrap());
+        assert!(ws_claims(&st, &h, None).is_err(), "missing Origin rejected");
+        h.insert(header::ORIGIN, "http://evil.local:9000".parse().unwrap());
+        assert!(
+            ws_claims(&st, &h, None).is_err(),
+            "mismatched Origin rejected"
+        );
+        h.insert(header::ORIGIN, "http://rdockr.local:9000".parse().unwrap());
+        assert_eq!(ws_claims(&st, &h, None).unwrap().role, 1);
+
+        // Demoting in DB invalidates admin role immediately even with old token.
+        {
+            let conn = st.db.lock().unwrap();
+            let mut u2 = u.clone();
+            u2["Role"] = 2.into();
+            u2["Username"] = "admin2".into();
+            db::put(&conn, users::BUCKET, u["Id"].as_i64().unwrap(), &u2).unwrap();
+        }
+        let c = ws_claims(&st, &h, None).unwrap();
+        assert_eq!((c.role, c.username.as_str()), (2, "admin2"));
+
+        // Deleting user invalidates token immediately.
+        db::delete(
+            &st.db.lock().unwrap(),
+            users::BUCKET,
+            u["Id"].as_i64().unwrap(),
+        )
+        .unwrap();
+        assert!(ws_claims(&st, &h, None).is_err());
+    }
+
+    #[test]
+    fn kubeconfig_scope_matcher() {
+        assert!(is_kube_proxy_path("/api/endpoints/1/kubernetes"));
+        assert!(is_kube_proxy_path(
+            "/api/endpoints/42/kubernetes/api/v1/pods"
+        ));
+        assert!(!is_kube_proxy_path(
+            "/api/endpoints/1/docker/containers/json"
+        ));
+        assert!(!is_kube_proxy_path("/api/users/me"));
+        assert!(!is_kube_proxy_path("/api/endpoints/abc/kubernetes"));
+    }
+
     #[tokio::test]
     async fn password_change_revokes_old_tokens() {
         let (app, admin) = app_with_admin().await;
@@ -335,6 +615,19 @@ mod tests {
                 .await
                 .0,
             StatusCode::NOT_FOUND
+        );
+        let bad_name = json!({"Username":"bad name","Password":"averylongpassword"});
+        assert_eq!(
+            call_h(
+                &app,
+                "POST",
+                "/api/users/admin/init",
+                &[("X-Setup-Token", "tok")],
+                bad_name
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
         );
         let body = json!({"Username":"admin","Password":"averylongpassword"});
         assert_eq!(

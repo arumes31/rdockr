@@ -33,6 +33,12 @@ to the right build.
 The agent sees the source address with host networking. Set the certificate SAN to
 the address or name the manager actually uses to dial this agent.
 
+Without `AGENT_MASTER_FINGERPRINT` the agent logs a warning and pins the first client
+certificate that connects, so any device in the allowed networks could take that place.
+Without `AGENT_ALLOW` it accepts Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and
+private networks (RFC 1918, ULA, loopback). `[::]:9001` falls back to `0.0.0.0:9001`
+where IPv6 is disabled.
+
 ```yaml
 services:
   rdockr-agent:

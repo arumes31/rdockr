@@ -40,6 +40,12 @@ struct CreatePayload {
     sub: Vec<String>,
 }
 
+fn dedup_ids(mut ids: Vec<i64>) -> Vec<i64> {
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 async fn create(
     State(s): State<AppState>,
     Extension(c): Extension<Claims>,
@@ -57,7 +63,7 @@ async fn create(
             "invalid payload: can't be public and administrators only",
         ));
     }
-    let conn = s.db.lock().unwrap();
+    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
     if access::find_rc(&conn, &p.resource_id, p.kind)?.is_some() {
         return Err(err(
             StatusCode::CONFLICT,
@@ -65,7 +71,9 @@ async fn create(
             "A resource control is already applied on this resource",
         ));
     }
-    let mut rc = access::new_rc(&p.resource_id, p.kind, &p.users, &p.teams);
+    let users = dedup_ids(p.users);
+    let teams = dedup_ids(p.teams);
+    let mut rc = access::new_rc(&p.resource_id, p.kind, &users, &teams);
     rc["SubResourceIds"] = p.sub.into();
     rc["Public"] = p.public.into();
     rc["AdministratorsOnly"] = p.admins_only.into();
@@ -96,12 +104,25 @@ async fn update(
             "invalid payload: can't be public and administrators only",
         ));
     }
-    let conn = s.db.lock().unwrap();
+    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
     let mut rc = db::get(&conn, BUCKET, id)?.ok_or_else(rc_not_found)?;
-    let (mut users, mut team_ids) = (p.users.clone(), p.teams.clone());
+    let (mut users, mut team_ids) = (dedup_ids(p.users.clone()), dedup_ids(p.teams.clone()));
     if !c.is_admin() {
         let teams = access::team_ids(&conn, c.id)?;
         let denied = |m: &str| err(StatusCode::FORBIDDEN, m, "Access denied to resource");
+        if rc["System"] == true {
+            return Err(denied(
+                "Permission denied to update system resource control",
+            ));
+        }
+        if rc["Type"] == access::rc_type::STACK
+            && let Some((eid, _)) = rc["ResourceId"].as_str().unwrap_or("").split_once('_')
+            && let Ok(eid) = eid.parse::<i64>()
+            && let Some(e) = db::get(&conn, super::endpoints::BUCKET, eid)?
+            && !access::can_use_endpoint(&conn, &c, &e)?
+        {
+            return Err(denied("Permission denied to access the resource control"));
+        }
         if !access::rc_allows(Some(&rc), &c, &teams) {
             return Err(denied("Permission denied to access the resource control"));
         }
@@ -123,10 +144,20 @@ async fn update(
                 .unwrap_or_default()
         };
         let (old_users, old_teams) = (ids("UserAccesses", "UserId"), ids("TeamAccesses", "TeamId"));
+        // Prevent cross-environment self-granting on public resource controls.
+        let explicitly_granted =
+            old_users.contains(&c.id) || old_teams.iter().any(|t| teams.contains(t));
+        if rc["Public"] == true && !explicitly_granted {
+            return Err(denied(
+                "Permission denied to update public resource control",
+            ));
+        }
         // A public control keeps its grants: the editor sends empty lists for "Public".
         if p.public {
             users.extend(old_users.iter().filter(|u| !p.users.contains(u)));
             team_ids.extend(old_teams.iter().filter(|t| !p.teams.contains(t)));
+            users = dedup_ids(users);
+            team_ids = dedup_ids(team_ids);
         }
         let added = p.users.iter().any(|u| *u != c.id && !old_users.contains(u))
             || p.teams

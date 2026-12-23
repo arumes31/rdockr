@@ -15,11 +15,15 @@ use axum::{
 use base64::{Engine, engine::general_purpose};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::process::Command;
+
+const MAX_CMD_OUTPUT: usize = 1 << 20;
+static WEBHOOK_RUNNING: LazyLock<Mutex<HashSet<i64>>> = LazyLock::new(Default::default);
+static WEBHOOK_PENDING: LazyLock<Mutex<HashSet<i64>>> = LazyLock::new(Default::default);
 
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 // shortcut: one fixed cap; 1000 containers took ~15 min on Docker Desktop. Make it a setting if
@@ -134,32 +138,48 @@ fn valid_name(n: &str) -> bool {
 /// A `git` command carrying the GitConfig's credentials and TLS setting, plus its checked URL.
 fn git_cmd(git: &Value) -> ApiResult<(Command, &str)> {
     let url = git["URL"].as_str().unwrap_or("");
-    // Only http(s): no local paths, file:// or ext:: transports.
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
+    // Only http(s) without embedded userinfo credentials (prevents secret leaks in DB/logs).
+    let parsed = reqwest::Url::parse(url)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .ok_or_else(|| {
+            bad_request("Invalid repository URL. Must correspond to a valid http(s) URL")
+        })?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(bad_request(
-            "Invalid repository URL. Must correspond to a valid http(s) URL",
+            "Repository URL must not contain embedded credentials",
         ));
     }
+    let origin = match parsed.port() {
+        Some(p) => format!(
+            "{}://{}:{}",
+            parsed.scheme(),
+            parsed.host_str().unwrap_or(""),
+            p
+        ),
+        None => format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or("")),
+    };
     let mut cmd = Command::new("git");
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
         .env("GIT_HTTP_LOW_SPEED_TIME", "60");
     let a = &git["Authentication"];
     if a.is_object() && !a["Password"].as_str().unwrap_or("").is_empty() {
-        // Passed via the environment so the credentials stay out of argv and .git/config.
-        // A token without a user name still needs one for basic auth.
+        // Scope the header to the repo origin and disable redirects so credentials never leak.
         let user = a["Username"]
             .as_str()
             .filter(|u| !u.is_empty())
             .unwrap_or("token");
         let token = general_purpose::STANDARD
             .encode(format!("{user}:{}", a["Password"].as_str().unwrap_or("")));
-        cmd.env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+        cmd.env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_KEY_0", format!("http.{origin}.extraHeader"))
             .env(
                 "GIT_CONFIG_VALUE_0",
                 format!("Authorization: Basic {token}"),
-            );
+            )
+            .env("GIT_CONFIG_KEY_1", "http.followRedirects")
+            .env("GIT_CONFIG_VALUE_1", "false");
     }
     if git["TLSSkipVerify"] == true {
         cmd.env("GIT_SSL_NO_VERIFY", "1");
@@ -187,32 +207,82 @@ pub async fn clone(git: &Value, dest: &FsPath) -> ApiResult<String> {
     )
 }
 
-/// Runs `cmd` to completion, killing it after `limit`.
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    while let Ok(n) = r.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > MAX_CMD_OUTPUT {
+            let drain = buf.len() - MAX_CMD_OUTPUT;
+            buf.drain(..drain);
+        }
+    }
+    buf
+}
+
+/// Runs `cmd` to completion with bounded stdout/stderr, killing it after `limit`.
 pub(super) async fn run(mut cmd: Command, what: &str, limit: Duration) -> ApiResult<String> {
-    cmd.kill_on_drop(true);
-    let out = tokio::time::timeout(limit, cmd.output())
-        .await
-        .map_err(|_| {
-            err(
-                StatusCode::GATEWAY_TIMEOUT,
-                what,
-                &format!("timed out after {}s", limit.as_secs()),
-            )
-        })?
+    cmd.kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, what, &e.to_string()))?;
-    if !out.status.success() {
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let res = tokio::time::timeout(limit, async {
+        let (out_b, err_b, status) = tokio::join!(
+            async move {
+                match stdout {
+                    Some(r) => read_capped(r).await,
+                    None => vec![],
+                }
+            },
+            async move {
+                match stderr {
+                    Some(r) => read_capped(r).await,
+                    None => vec![],
+                }
+            },
+            child.wait()
+        );
+        (out_b, err_b, status)
+    })
+    .await
+    .map_err(|_| {
+        err(
+            StatusCode::GATEWAY_TIMEOUT,
+            what,
+            &format!("timed out after {}s", limit.as_secs()),
+        )
+    })?;
+    let status = res
+        .2
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, what, &e.to_string()))?;
+    if !status.success() {
         return Err(err(
             StatusCode::INTERNAL_SERVER_ERROR,
             what,
-            String::from_utf8_lossy(&out.stderr).trim(),
+            String::from_utf8_lossy(&res.1).trim(),
         ));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    Ok(String::from_utf8_lossy(&res.0).to_string())
 }
 
-/// Points `docker` at the environment's engine, TLS included.
-pub(super) fn target(cmd: &mut Command, endpoint: &Value) {
+/// Points `docker` at a Type 1 Docker API environment's engine, TLS included.
+pub(super) fn target(cmd: &mut Command, endpoint: &Value) -> ApiResult<()> {
     let url = endpoint["URL"].as_str().unwrap_or("");
+    if endpoint["Type"] != 1 || !(url.starts_with("unix://") || url.starts_with("tcp://")) {
+        return Err(err(
+            StatusCode::NOT_IMPLEMENTED,
+            "Unsupported environment",
+            "Stacks require a unix:// or tcp:// Docker API environment",
+        ));
+    }
     cmd.env("DOCKER_HOST", url);
     if url.starts_with("tcp://") && endpoint["TLSConfig"]["TLS"] == true {
         let tls = endpoints::tls_dir(endpoint["Id"].as_i64().unwrap_or(0));
@@ -221,15 +291,14 @@ pub(super) fn target(cmd: &mut Command, endpoint: &Value) {
             cmd.env("DOCKER_TLS_VERIFY", "1");
         }
     }
+    Ok(())
 }
 
 /// A new stack must not take over a compose project that already has containers: a failed
 /// first deploy runs `down` on the project, which would remove them.
-/// shortcut: not held through the deploy, so two environments on the same engine creating the
-/// same name at the same moment can still collide; lock on engine+name if that ever matters.
 pub(super) async fn ensure_new_project(endpoint: &Value, name: &str) -> ApiResult<()> {
     let mut cmd = Command::new("docker");
-    target(&mut cmd, endpoint);
+    target(&mut cmd, endpoint)?;
     let label = format!("label=com.docker.compose.project={name}");
     cmd.args(["ps", "-aq", "--filter", &label]);
     if run(cmd, "Unable to list containers", GIT_TIMEOUT)
@@ -257,8 +326,8 @@ async fn compose(stack: &Value, endpoint: &Value, args: &[&str]) -> ApiResult<()
     let dir = PathBuf::from(stack["ProjectPath"].as_str().unwrap_or(""));
     let mut cmd = Command::new("docker");
     // Before target(), so a stack variable can't unset DOCKER_HOST and the like.
-    let env_file = stack_env(&mut cmd, &dir, &stack["Env"])?;
-    target(&mut cmd, endpoint);
+    let env_file = stack_env(&mut cmd, &stack["Env"])?;
+    target(&mut cmd, endpoint)?;
     cmd.current_dir(&dir)
         .args(["compose", "-p", stack["Name"].as_str().unwrap_or("")])
         .arg("--env-file")
@@ -266,7 +335,12 @@ async fn compose(stack: &Value, endpoint: &Value, args: &[&str]) -> ApiResult<()
     let files = std::iter::once(&stack["EntryPoint"])
         .chain(stack["AdditionalFiles"].as_array().into_iter().flatten());
     for f in files.filter_map(Value::as_str) {
-        cmd.arg("-f").arg(dir.join(f));
+        if !safe_relative(f) {
+            return Err(bad_request("Invalid compose file path"));
+        }
+        let p = dir.join(f);
+        super::stacks::check_inside(&dir, &p)?;
+        cmd.arg("-f").arg(p);
     }
     cmd.args(args);
     run(cmd, "Failed to deploy a stack", DEPLOY_TIMEOUT)
@@ -274,14 +348,24 @@ async fn compose(stack: &Value, endpoint: &Value, args: &[&str]) -> ApiResult<()
         .map(drop)
 }
 
-/// Rejects stack `Env` entries that would break the env file's lines.
+/// Rejects stack `Env` entries that are not `{name: string, value: string}` or contain line breaks / NUL.
 pub(super) fn validate_env(env: &Value) -> ApiResult<()> {
-    for p in env.as_array().into_iter().flatten() {
+    if env.is_null() {
+        return Ok(());
+    }
+    let Some(arr) = env.as_array() else {
+        return Err(bad_request("Invalid Env"));
+    };
+    for p in arr {
         let Some(name) = p["name"].as_str() else {
-            continue;
+            return Err(bad_request("Invalid environment variable name"));
         };
-        let value = p["value"].as_str().unwrap_or("");
-        if !super::swarm::env_name_chars(name) || value.contains(['\n', '\r']) {
+        let value = match p.get("value") {
+            None | Some(Value::Null) => "",
+            Some(Value::String(s)) => s.as_str(),
+            _ => return Err(bad_request("Invalid environment variable value")),
+        };
+        if !super::swarm::env_name_chars(name) || value.contains(['\n', '\r', '\0']) {
             return Err(bad_request(&format!(
                 "Invalid environment variable '{}'",
                 name.escape_debug()
@@ -291,17 +375,13 @@ pub(super) fn validate_env(env: &Value) -> ApiResult<()> {
     Ok(())
 }
 
-/// Writes the stack `Env` as a compose env file, quoted so `#`, spaces, quotes and `$` stay
-/// literal: single quotes (no interpolation) unless the value holds `'` or ends in `\\`, which
-/// compose-go's dotenv parser can't express there; then double quotes with `\\`, `"` escaped
-/// and `$` doubled (compose's interpolation escape).
+/// Writes the stack `Env` as a compose env file with `0600` permissions, quoted so `#`, spaces,
+/// quotes and `$` stay literal.
 pub(super) fn write_env_file(path: &FsPath, env: &Value) -> ApiResult<()> {
     validate_env(env)?;
     let mut out = String::new();
     for p in env.as_array().into_iter().flatten() {
-        let Some(name) = p["name"].as_str() else {
-            continue;
-        };
+        let name = p["name"].as_str().unwrap_or("");
         let value = p["value"].as_str().unwrap_or("");
         if !value.contains('\'') && !value.ends_with('\\') {
             out.push_str(&format!("{name}='{value}'\n"));
@@ -313,7 +393,7 @@ pub(super) fn write_env_file(path: &FsPath, env: &Value) -> ApiResult<()> {
             .replace('$', "$$");
         out.push_str(&format!("{name}=\"{v}\"\n"));
     }
-    std::fs::write(path, out).map_err(internal)
+    crate::tunnel::write_private(path, &out).map_err(internal)
 }
 
 /// A per-invocation env file, deleted on drop: concurrent compose runs never share one.
@@ -325,10 +405,17 @@ impl Drop for EnvFile {
     }
 }
 
-/// Writes the stack `Env` to a fresh env file in `dir` and unsets those names in `cmd`, so
-/// compose interpolation takes the file's values over rdockr's own process environment.
-pub(super) fn stack_env(cmd: &mut Command, dir: &FsPath, env: &Value) -> ApiResult<EnvFile> {
-    let f = EnvFile(dir.join(format!("stack-{}.env", uuid::Uuid::new_v4().simple())));
+/// Writes the stack `Env` to a private env file under `<data>/tmp/` (outside the bind-mountable
+/// project dir) and unsets those names in `cmd`.
+pub(super) fn stack_env(cmd: &mut Command, env: &Value) -> ApiResult<EnvFile> {
+    let tmp = super::data_dir().join("tmp");
+    std::fs::create_dir_all(&tmp).map_err(internal)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700));
+    }
+    let f = EnvFile(tmp.join(format!("stack-{}.env", uuid::Uuid::new_v4().simple())));
     write_env_file(&f.0, env)?;
     for p in env.as_array().into_iter().flatten() {
         // Keep PATH: the command itself still has to be found.
@@ -392,7 +479,18 @@ async fn create(
             ));
         }
     }
-    if let Some(w) = webhook_of(&p)
+    let mut auto_update = p["AutoUpdate"].clone();
+    let canonical_webhook = if let Some(w) = webhook_of(&p) {
+        let u = uuid::Uuid::parse_str(w)
+            .map_err(|_| bad_request("Invalid webhook identifier"))?
+            .hyphenated()
+            .to_string();
+        auto_update["Webhook"] = u.clone().into();
+        Some(u)
+    } else {
+        None
+    };
+    if let Some(ref w) = canonical_webhook
         && webhook_taken(&s, w, 0)?
     {
         return Err(err(
@@ -435,15 +533,16 @@ async fn create(
         "Env": if p["Env"].is_array() { p["Env"].clone() } else { json!([]) },
         "ResourceControl": null, "Status": 1, "ProjectPath": "", "CreationDate": now_secs(),
         "CreatedBy": c.username, "UpdateDate": 0, "UpdatedBy": "", "AdditionalFiles": extra,
-        "AutoUpdate": p["AutoUpdate"].clone(), "Option": null, "GitConfig": git,
+        "AutoUpdate": auto_update, "Option": null, "GitConfig": git,
         "FromAppTemplate": p["FromAppTemplate"] == true, "Namespace": "", "IsComposeFormat": false,
     });
     stack["GitConfig"]["ConfigHash"] = hash.into();
     let id = {
         let mut stored = public(stack.clone());
-        let conn = s.db.lock().unwrap();
-        // Checked again under the lock: a create with the same name may have won during the clone.
-        let taken = db::list(&conn, BUCKET)?
+        let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        // Checked again under the lock: a create with the same name or webhook may have won during clone.
+        let list = db::list(&conn, BUCKET)?;
+        let taken = list
             .iter()
             .any(|x| x["Name"] == name.as_str() && x["EndpointId"] == q.endpoint_id);
         if taken {
@@ -451,40 +550,55 @@ async fn create(
             let m = "A stack with this name already exists";
             return Err(err(StatusCode::CONFLICT, m, m));
         }
+        if let Some(ref w) = canonical_webhook
+            && list
+                .iter()
+                .any(|x| x["AutoUpdate"]["Webhook"] == w.as_str())
+        {
+            let _ = std::fs::remove_dir_all(&tmp);
+            let m = "Webhook ID already exists";
+            return Err(err(StatusCode::CONFLICT, m, m));
+        }
         let id = db::insert(&conn, BUCKET, &mut stored)?;
         stack["Id"] = id.into();
         id
     };
-    let dir = project_dir(id);
-    let _ = std::fs::remove_dir_all(&dir);
-    let moved = std::fs::rename(&tmp, &dir);
-    stack["ProjectPath"] = dir.to_string_lossy().into();
-    let res = match moved {
-        Ok(()) => deploy(&stack, &endpoint, false).await,
-        Err(e) => Err(internal(e)),
-    };
-    // Don't leave the containers of a half-done deploy behind. If that fails too, keep the
-    // stack (inactive) so they can still be removed through it.
-    let removed = res.is_ok()
-        || compose(&stack, &endpoint, &["down", "--remove-orphans"])
-            .await
-            .is_ok();
-    let conn = s.db.lock().unwrap();
-    if let Err(e) = res {
-        if !removed {
-            stack["Status"] = 2.into();
-            save(&conn, id, &stack)?;
+    tokio::spawn(async move {
+        let lock = stack_lock(id);
+        let _guard = lock.lock().await;
+        let dir = project_dir(id);
+        let _ = std::fs::remove_dir_all(&dir);
+        let moved = std::fs::rename(&tmp, &dir);
+        stack["ProjectPath"] = dir.to_string_lossy().into();
+        let res = match moved {
+            Ok(()) => deploy(&stack, &endpoint, false).await,
+            Err(e) => Err(internal(e)),
+        };
+        // Don't leave the containers of a half-done deploy behind. If that fails too, keep the
+        // stack (inactive) so they can still be removed through it.
+        let removed = res.is_ok()
+            || compose(&stack, &endpoint, &["down", "--remove-orphans"])
+                .await
+                .is_ok();
+        let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = res {
+            if !removed {
+                stack["Status"] = 2.into();
+                save(&conn, id, &stack)?;
+                return Err(e);
+            }
+            // A stack that fails to deploy is not kept.
+            db::delete(&conn, BUCKET, id)?;
+            db::delete(&conn, CREDENTIALS, id)?;
+            let _ = std::fs::remove_dir_all(&tmp);
+            let _ = std::fs::remove_dir_all(&dir);
             return Err(e);
         }
-        // A stack that fails to deploy is not kept.
-        db::delete(&conn, BUCKET, id)?;
-        db::delete(&conn, CREDENTIALS, id)?;
-        let _ = std::fs::remove_dir_all(&tmp);
-        let _ = std::fs::remove_dir_all(&dir);
-        return Err(e);
-    }
-    save(&conn, id, &stack)?;
-    Ok(Json(public(stack)))
+        save(&conn, id, &stack)?;
+        Ok(Json(public(stack)))
+    })
+    .await
+    .map_err(internal)?
 }
 
 async fn redeploy(
@@ -565,19 +679,38 @@ async fn refresh(
         return Ok(public(stack));
     }
     // Removed while cloning: don't redeploy it.
-    if db::get(&s.db.lock().unwrap(), BUCKET, id)?.is_none() {
+    if db::get(&s.db.lock().unwrap_or_else(|e| e.into_inner()), BUCKET, id)?.is_none() {
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(gone());
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    let bak = dir.with_extension(format!("bak-{}", uuid::Uuid::new_v4().simple()));
+    let had_dir = dir.exists();
+    if had_dir {
+        std::fs::rename(&dir, &bak).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&tmp);
+            internal(e)
+        })?;
+    }
     if let Err(e) = std::fs::rename(&tmp, &dir) {
+        if had_dir {
+            let _ = std::fs::rename(&bak, &dir);
+        }
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(internal(e));
     }
     stack["ProjectPath"] = dir.to_string_lossy().into();
     stack["GitConfig"]["ConfigHash"] = hash.into();
-    deploy(&stack, &endpoint, pull).await?;
-    let conn = s.db.lock().unwrap();
+    if let Err(e) = deploy(&stack, &endpoint, pull).await {
+        let _ = std::fs::remove_dir_all(&dir);
+        if had_dir {
+            let _ = std::fs::rename(&bak, &dir);
+        }
+        return Err(e);
+    }
+    if had_dir {
+        let _ = std::fs::remove_dir_all(&bak);
+    }
+    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
     let mut fresh = load_with_secret(&conn, id)?.ok_or_else(gone)?;
     apply(&mut fresh);
     fresh["ProjectPath"] = stack["ProjectPath"].take();
@@ -618,14 +751,20 @@ async fn update_git(
         let m = "No Git config in the found stack";
         return Err(err(StatusCode::INTERNAL_SERVER_ERROR, m, m));
     }
-    if let Some(w) = webhook_of(&p)
-        && webhook_taken(&s, w, id)?
-    {
-        return Err(err(
-            StatusCode::CONFLICT,
-            "Webhook ID already exists",
-            "webhook ID already exists",
-        ));
+    let mut auto_update = p["AutoUpdate"].clone();
+    if let Some(w) = webhook_of(&p) {
+        let u = uuid::Uuid::parse_str(w)
+            .map_err(|_| bad_request("Invalid webhook identifier"))?
+            .hyphenated()
+            .to_string();
+        if webhook_taken(&s, &u, id)? {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "Webhook ID already exists",
+                "webhook ID already exists",
+            ));
+        }
+        auto_update["Webhook"] = u.into();
     }
     let entry = p["ConfigFilePath"].as_str().filter(|f| !f.is_empty());
     let extra = if p["AdditionalFiles"].is_array() {
@@ -638,6 +777,7 @@ async fn update_git(
         &extra,
     )?;
     let g = &mut stack["GitConfig"];
+    let prev_url = g["URL"].as_str().unwrap_or("").to_string();
     g["ReferenceName"] = p["RepositoryReferenceName"].as_str().unwrap_or("").into();
     if let Some(f) = entry {
         g["ConfigFilePath"] = f.into();
@@ -646,11 +786,18 @@ async fn update_git(
     if let Some(u) = p["RepositoryURL"].as_str().filter(|u| !u.is_empty()) {
         g["URL"] = u.into();
     }
+    // Validate the URL unconditionally, even when authentication is off.
+    let _ = git_cmd(g)?;
     if p["RepositoryAuthentication"] == true {
-        let old = g["Authentication"]["Password"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
+        let url_changed = g["URL"].as_str().unwrap_or("") != prev_url;
+        let old = if url_changed {
+            String::new()
+        } else {
+            g["Authentication"]["Password"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        };
         let pw = p["RepositoryPassword"]
             .as_str()
             .filter(|p| !p.is_empty())
@@ -670,7 +817,7 @@ async fn update_git(
         stack["EntryPoint"] = f.into();
     }
     stack["AdditionalFiles"] = extra;
-    stack["AutoUpdate"] = p["AutoUpdate"].clone();
+    stack["AutoUpdate"] = auto_update;
     if p["Env"].is_array() {
         validate_env(&p["Env"])?;
         stack["Env"] = p["Env"].clone();
@@ -685,20 +832,30 @@ async fn update_git(
 }
 
 /// `POST /api/stacks/webhooks/{uuid}`: answers 204 at once and redeploys in the background when
-/// the repository moved (or always with ForceUpdate).
+/// the repository moved (or always with ForceUpdate). Coalesces overlapping triggers per stack.
 async fn webhook(State(s): State<AppState>, Path(w): Path<String>) -> ApiResult<StatusCode> {
-    if uuid::Uuid::parse_str(&w).is_err() {
-        return Err(bad_request("Invalid webhook identifier route variable"));
-    }
+    let want = uuid::Uuid::parse_str(&w)
+        .map_err(|_| bad_request("Invalid webhook identifier route variable"))?
+        .hyphenated()
+        .to_string();
     let stack = {
-        let conn = s.db.lock().unwrap();
-        db::list(&conn, BUCKET)?
-            .into_iter()
-            .find(|x| x["AutoUpdate"]["Webhook"] == w.as_str())
+        let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        db::list(&conn, BUCKET)?.into_iter().find(|x| {
+            x["AutoUpdate"]["Webhook"].as_str().is_some_and(|stored| {
+                super::auth::constant_time_eq(stored.as_bytes(), want.as_bytes())
+            })
+        })
     };
     let Some(stack) = stack else {
         return Err(not_found("Unable to find the stack by webhook ID"));
     };
+    if stack["Status"] != 1 {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "Autoupdate for the stack isn't available",
+            "stack is not active",
+        ));
+    }
     let id = stack["Id"].as_i64().unwrap_or(0);
     let author = [&stack["UpdatedBy"], &stack["CreatedBy"]]
         .into_iter()
@@ -706,23 +863,62 @@ async fn webhook(State(s): State<AppState>, Path(w): Path<String>) -> ApiResult<
         .find(|a| !a.is_empty())
         .unwrap_or("")
         .to_string();
-    let author_exists = db::list(&s.db.lock().unwrap(), "users")?
+    let author_is_admin = db::list(&s.db.lock().unwrap_or_else(|e| e.into_inner()), "users")?
         .iter()
-        .any(|u| u["Username"] == author.as_str());
-    if !author_exists {
+        .any(|u| u["Username"] == author.as_str() && u["Role"] == 1);
+    if !author_is_admin {
         return Err(err(
             StatusCode::CONFLICT,
             "Autoupdate for the stack isn't available",
-            "stack author user is missing",
+            "stack author user is missing or no longer an administrator",
         ));
     }
     let au = &stack["AutoUpdate"];
     let (pull, force) = (au["ForcePullImage"] == true, au["ForceUpdate"] == true);
-    tokio::spawn(async move {
-        if let Err(e) = refresh(&s, id, &author, pull, !force, |_| {}).await {
-            eprintln!("webhook failed to redeploy stack {id}: {}", e.details);
+    let should_spawn = {
+        let mut running = WEBHOOK_RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        if running.insert(id) {
+            true
+        } else {
+            WEBHOOK_PENDING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id);
+            false
         }
-    });
+    };
+    if should_spawn {
+        tokio::spawn(async move {
+            loop {
+                if let Err(e) = refresh(&s, id, &author, pull, !force, |_| {}).await {
+                    eprintln!("webhook failed to redeploy stack {id}: {}", e.details);
+                }
+                let again = WEBHOOK_PENDING
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                if !again {
+                    WEBHOOK_RUNNING
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id);
+                    // Re-check in case a trigger arrived right between remove(&id) above.
+                    if WEBHOOK_PENDING
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id)
+                    {
+                        WEBHOOK_RUNNING
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(id);
+                        continue;
+                    }
+                    break;
+                }
+            }
+        });
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -817,7 +1013,7 @@ mod tests {
             let conn = st.db.lock().unwrap();
             let mut plain = json!({"Name": "plain", "EndpointId": 1});
             db::insert(&conn, BUCKET, &mut plain).unwrap(); // id 1, no git
-            let mut g = json!({"Name": "web", "EndpointId": 1, "Type": 2, "EntryPoint": "a.yml",
+            let mut g = json!({"Name": "web", "EndpointId": 1, "Type": 2, "Status": 1, "EntryPoint": "a.yml",
                 "CreatedBy": "ghost", "GitConfig": {"URL": "https://x/y.git", "ConfigHash": "h",
                 "Authentication": null}, "AutoUpdate": {"Webhook": wh}});
             db::insert(&conn, BUCKET, &mut g).unwrap(); // id 2

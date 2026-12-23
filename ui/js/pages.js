@@ -2,8 +2,9 @@
 import { h, clear, icon, iconBtn, pill, toast, modal, field, confirmDialog } from './dom.js';
 import { get, post, put, del, api, docker } from './api.js';
 import { listPage, statTiles } from './table.js';
-import { containerState, containerName, stackOf, portList, logStream, formatBytes, cpuPercent, envKind } from './lib.js';
+import { containerState, containerName, stackOf, portList, logStream, formatBytes, cpuPercent, envKind, parsePorts, parseImageRef, parseEnvText, parseEvents, encodeUtf8Base64 } from './lib.js';
 import { RC, accessSection, policyModal, teamDetail } from './access.js';
+import { switchEnv, refreshEnv, onCleanup } from './app.js';
 
 const D = (ctx, p) => docker(ctx.env.Id, p);
 const go = (hash) => { location.hash = hash; };
@@ -21,22 +22,37 @@ const needEnv = (el, ctx, kind = 'docker') => {
   return true;
 };
 
-/** Simple form modal: fields [{name,label,type?,value?,options?,hint?}] -> onSubmit(values). */
+/** Runs an async action over multiple items, reporting partial failures cleanly. */
+async function runAll(rows, fn, label) {
+  const results = await Promise.allSettled(rows.map(fn));
+  const errs = results.filter((r) => r.status === 'rejected').map((r) => r.reason?.message || String(r.reason));
+  const ok = results.length - errs.length;
+  if (errs.length) {
+    toast(`${label}: ${ok} succeeded, ${errs.length} failed (${errs[0]})`, 'err');
+    return false;
+  }
+  toast(`${label}: ${ok} item(s)`);
+  return true;
+}
+
+/** Simple form modal: fields [{name,label,type?,value?,options?,hint?,disabled?}] -> onSubmit(values). */
 function formModal(title, fields, onSubmit, submit = 'Create') {
   const inputs = {};
+  const submitBtn = h('button', { type: 'submit', form: 'mf', class: 'btn btn-primary' }, submit);
   const form = h('form', { id: 'mf', onsubmit: async (e) => {
     e.preventDefault();
+    submitBtn.disabled = true;
     const v = Object.fromEntries(Object.entries(inputs).map(([k, i]) => [k, i.type === 'checkbox' ? i.checked : i.value]));
-    try { await onSubmit(v); m.close(); toast(`${title}: done`); } catch (err) { toast(err.message, 'err'); }
+    try { await onSubmit(v); m.close(); toast(`${title}: done`); } catch (err) { toast(err.message, 'err'); submitBtn.disabled = false; }
   } }, fields.map((f) => {
     let i;
-    if (f.options) i = h('select', {}, f.options.map(([val, lab]) => h('option', { value: val, selected: String(val) === String(f.value) }, lab)));
-    else if (f.type === 'textarea') i = h('textarea', { rows: '12', class: 'mono', spellcheck: 'false' }, f.value || '');
-    else i = h('input', { type: f.type || 'text', value: f.type === 'checkbox' ? null : f.value, checked: f.type === 'checkbox' ? f.value : null, required: f.required });
+    if (f.options) i = h('select', { disabled: f.disabled }, f.options.map(([val, lab]) => h('option', { value: val, selected: String(val) === String(f.value) }, lab)));
+    else if (f.type === 'textarea') i = h('textarea', { rows: '12', class: 'mono', spellcheck: 'false', disabled: f.disabled }, f.value || '');
+    else i = h('input', { type: f.type || 'text', value: f.type === 'checkbox' ? null : f.value, checked: f.type === 'checkbox' ? f.value : null, required: f.required, disabled: f.disabled });
     inputs[f.name] = i;
     return field(f.label, i, f.hint);
   }));
-  const m = modal(title, form, [h('button', { type: 'submit', form: 'mf', class: 'btn btn-primary' }, submit)]);
+  const m = modal(title, form, [submitBtn]);
   return m;
 }
 
@@ -50,7 +66,7 @@ async function dashboard(el, { ctx }) {
     ['Hostname', i.Name], ['Docker', i.ServerVersion], ['OS', i.OperatingSystem], ['Kernel', i.KernelVersion],
     ['CPUs', i.NCPU], ['Memory', formatBytes(i.MemTotal)], ['rdockr API', ctx.version]].flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, String(v ?? ''))])) : h('p', { class: 'muted' }, 'No Docker environment selected.'));
   w('Environments', h('ul', { class: 'envlist' }, ctx.envs.map((e) => h('li', {},
-    stateCell(e.Status === 1 ? 'running' : 'failed', e.Status === 1 ? 'up' : 'down'), h('a', { href: '#/dashboard', onclick: () => { localStorage.setItem('rdockr.env', e.Id); } }, e.Name),
+    stateCell(e.Status === 1 ? 'running' : 'failed', e.Status === 1 ? 'up' : 'down'), h('a', { href: '#/dashboard', onclick: (ev) => { ev.preventDefault(); switchEnv(e.Id); } }, e.Name),
     pill(envKind(e.Type), envKind(e.Type) === 'kubernetes' ? 'violet' : 'blue')))));
   if (!i) return;
   const [cs, ims, vols, nets, stacks] = await Promise.all([
@@ -63,27 +79,30 @@ async function dashboard(el, { ctx }) {
     ['Volumes', (vols.Volumes || []).length, 'accent', '#/volumes'], ['Networks', nets.length, 'accent', '#/networks'],
     ['Stacks', stacks.filter((s) => s.EndpointId === ctx.env.Id).length, 'accent', '#/stacks']]));
   const now = Math.floor(Date.now() / 1000);
-  const evs = parseEvents(await get(D(ctx, `/events?since=${now - 86400}&until=${now}`)).catch(() => '')).slice(-8).reverse();
+  const evs = parseEvents(await get(D(ctx, `/events?since=${now - 86400}&until=${now}`)).catch(() => ''), 8).reverse();
   w('Recent events', evs.length ? h('ul', { class: 'events' }, evs.map((e) => h('li', {}, h('time', {}, new Date(e.time * 1000).toLocaleTimeString()),
     pill(e.Type, 'grey'), ` ${e.Action} `, h('strong', {}, e.Actor?.Attributes?.name || shortId(e.Actor?.ID))))) : h('p', { class: 'muted' }, 'No events in the last 24 hours.'), 'wide');
-}
-
-function parseEvents(text) {
-  if (Array.isArray(text)) return text;
-  if (text && typeof text === 'object') return [text];
-  return String(text || '').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
 }
 
 // ---------- Containers ----------
 function containers(el, { ctx }) {
   if (needEnv(el, ctx)) return;
-  const act = (verb) => (rows) => Promise.all(rows.map((r) => post(D(ctx, `/containers/${r.Id}/${verb}`)))).then(() => toast(`${verb}: ${rows.length} container(s)`));
+  const act = (verb) => (rows) => runAll(rows, (r) => post(D(ctx, `/containers/${r.Id}/${verb}`)), verb);
   const STATE_ORDER = { failed: 0, unhealthy: 1, running: 2, stopped: 3 };
   const counts = { images: '…', volumes: '…' };
   const page = listPage(el, {
     title: 'Containers',
-    load: async () => (await get(D(ctx, '/containers/json?all=1'))).map((c, i) => ({ ...c, _ref: i + 1, _state: containerState(c), _name: containerName(c) })),
+    load: async () => (await get(D(ctx, '/containers/json?all=1'))).map((c, i) => ({
+      ...c,
+      _ref: i + 1,
+      _state: containerState(c),
+      _name: containerName(c),
+      _ports: portList(c),
+      _created: ago(c.Created),
+    })),
     rowId: (r) => r.Id,
+    chips: [{ label: 'All' }, { label: 'Running', test: (r) => r._state === 'running' }, { label: 'Stopped', test: (r) => r._state === 'stopped' },
+      { label: 'Unhealthy', test: (r) => r._state === 'unhealthy' || r._state === 'failed' }],
     stats: (rows) => {
       const n = (...st) => rows.filter((r) => st.includes(r._state)).length;
       return statTiles([['Running', n('running'), 'up'], ['Stopped', n('stopped'), 'off'], ['Unhealthy', n('failed', 'unhealthy'), 'down'],
@@ -94,9 +113,9 @@ function containers(el, { ctx }) {
       { key: '_name', label: 'Name', render: (r) => nameCell(r._name, `#/containers/${r.Id}`) },
       { key: 'Image', label: 'Image', render: (r) => h('span', { class: 'clip img', title: r.Image }, r.Image.replace(/^sha256:/, '').slice(0, 60)) },
       { key: 'Status', label: 'State' },
-      { key: 'ports', label: 'Published ports', render: (r) => pills(portList(r), 'chip'), text: (r) => portList(r).join(' ') },
+      { key: 'ports', label: 'Published ports', render: (r) => pills(r._ports, 'chip'), text: (r) => r._ports.join(' ') },
       { key: 'stack', label: 'Stack', render: (r) => (stackOf(r) ? stackCell(stackOf(r)) : ''), text: stackOf },
-      { key: 'Created', label: 'Created', render: (r) => ago(r.Created), text: (r) => ago(r.Created) },
+      { key: '_created', label: 'Created' },
       { key: '_ref', label: 'Ref.', num: true },
     ],
     views: [
@@ -109,13 +128,13 @@ function containers(el, { ctx }) {
       { label: 'Stack', onClick: () => go('#/stacks/new') },
       { label: 'From app template', onClick: () => go('#/templates') }] },
     edit: (r) => go(`#/containers/${r.Id}`),
-    remove: (rows) => Promise.all(rows.map((r) => del(D(ctx, `/containers/${r.Id}?force=true&v=0`)))),
+    remove: (rows) => runAll(rows, (r) => del(D(ctx, `/containers/${r.Id}?force=true&v=0`)), 'Delete'),
     actions: [{ label: 'Start', icon: 'play', multi: true, run: act('start') }, { label: 'Stop', icon: 'stop', multi: true, run: act('stop') },
       { label: 'Restart', icon: 'restart', multi: true, run: act('restart') }],
     open: (r) => go(`#/containers/${r.Id}`),
   });
   Promise.all([get(D(ctx, '/images/json')), get(D(ctx, '/volumes'))])
-    .then(([ims, vols]) => { counts.images = ims.length; counts.volumes = (vols.Volumes || []).length; page.reload(); }).catch(() => {});
+    .then(([ims, vols]) => { counts.images = ims.length; counts.volumes = (vols.Volumes || []).length; page.updateStats(); }).catch(() => {});
 }
 
 async function containerDetail(el, { id, query, ctx }) {
@@ -124,12 +143,14 @@ async function containerDetail(el, { id, query, ctx }) {
   const tab = query.tab || 'inspect';
   const tabs = [['inspect', 'Inspect', 'info'], ['logs', 'Logs', 'logs'], ['stats', 'Stats', 'stats'], ['console', 'Console', 'term'], ['access', 'Access', 'key']];
   const running = c.State.Running;
+  const refresh = async () => { el.replaceChildren(); await containerDetail(el, { id, query, ctx }); };
   const action = (verb) => h('button', { type: 'button', class: 'btn', onclick: async () => {
-    try { await post(D(ctx, `/containers/${c.Id}/${verb}`)); toast(`${verb}: ${c.Name.slice(1)}`); go(`#/containers/${c.Id}?tab=${tab}&r=${Date.now()}`); } catch (e) { toast(e.message, 'err'); }
+    try { await post(D(ctx, `/containers/${c.Id}/${verb}`)); toast(`${verb}: ${c.Name.slice(1)}`); await refresh(); } catch (e) { toast(e.message, 'err'); }
   } }, icon({ start: 'play', stop: 'stop', restart: 'restart' }[verb]), verb[0].toUpperCase() + verb.slice(1));
   const body = h('div', { class: 'tabbody' });
+  const cStatus = running ? (c.State.Health ? `(${c.State.Health.Status})` : '') : `Exited (${c.State.ExitCode})`;
   el.append(
-    h('div', { class: 'detail-head' }, stateCell(containerState({ State: c.State.Status, Status: c.State.Health ? `(${c.State.Health.Status})` : `Exited (${c.State.ExitCode})` })),
+    h('div', { class: 'detail-head' }, stateCell(containerState({ State: c.State.Status, Status: cStatus })),
       h('h1', {}, c.Name.slice(1)), pill(c.Config.Image, 'grey'), h('span', { class: 'grow' }),
       running ? action('stop') : action('start'), action('restart'),
       h('button', { type: 'button', class: 'btn', onclick: async () => {
@@ -157,10 +178,22 @@ async function containerDetail(el, { id, query, ctx }) {
     const ts = h('input', { type: 'checkbox' });
     const MAX = 400000;
     let ctrl;
-    // follow=1 keeps the response open; the body is read as it arrives (no polling).
+    let raf = 0;
+    let buf = '';
+    const flush = () => {
+      raf = 0;
+      if (!pre.isConnected) return;
+      const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
+      pre.textContent = buf;
+      if (atEnd) pre.scrollTop = pre.scrollHeight;
+    };
+    const schedule = () => { if (!raf) raf = requestAnimationFrame(flush); };
+    // follow=1 keeps the response open; buffer in JS and flush once per animation frame.
     const load = async () => {
       ctrl?.abort();
+      if (raf) { cancelAnimationFrame(raf); raf = 0; }
       const my = (ctrl = new AbortController());
+      buf = '';
       pre.textContent = '';
       try {
         const res = await api('GET', D(ctx, `/containers/${c.Id}/logs?stdout=1&stderr=1&tail=${tail.value}&timestamps=${ts.checked ? 1 : 0}&follow=${follow.checked ? 1 : 0}`), undefined, { raw: true, signal: my.signal });
@@ -170,16 +203,19 @@ async function containerDetail(el, { id, query, ctx }) {
           const { done, value } = await reader.read();
           if (done) break;
           if (!pre.isConnected) { my.abort(); break; }
-          const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
-          pre.append(feed(value));
-          if (pre.textContent.length > MAX) pre.textContent = pre.textContent.slice(-MAX / 2);
-          if (atEnd) pre.scrollTop = pre.scrollHeight;
+          const chunk = feed(value);
+          if (chunk) {
+            buf += chunk;
+            if (buf.length > MAX) buf = buf.slice(-MAX / 2);
+            schedule();
+          }
         }
-        if (!pre.textContent) pre.textContent = '(no output)';
+        if (raf) { cancelAnimationFrame(raf); raf = 0; }
+        pre.textContent = buf || '(no output)';
       } catch (e) { if (e.name !== 'AbortError') pre.textContent = e.message; }
     };
     tail.onchange = load; ts.onchange = load; follow.onchange = load;
-    window.addEventListener('hashchange', () => ctrl?.abort(), { once: true });
+    onCleanup(() => { ctrl?.abort(); if (raf) { cancelAnimationFrame(raf); raf = 0; } });
     body.append(h('div', { class: 'toolbar' }, h('label', { class: 'chk' }, follow, 'Follow'), h('label', { class: 'chk' }, ts, 'Timestamps'),
       h('label', { class: 'chk' }, 'Lines ', tail), iconBtn('refresh', 'Reload logs', load)), pre);
     load();
@@ -188,10 +224,15 @@ async function containerDetail(el, { id, query, ctx }) {
     const hist = [];
     const spark = h('div', { class: 'spark', role: 'img', 'aria-label': 'CPU history' });
     body.append(running ? h('div', {}, out, h('h2', {}, 'CPU % (last minute)'), spark) : h('p', { class: 'muted' }, 'Container is not running.'));
+    let timer = 0;
+    const ctrl = new AbortController();
+    let stopped = false;
+    onCleanup(() => { stopped = true; clearTimeout(timer); ctrl.abort(); });
     const tick = async () => {
-      if (!out.isConnected) return clearInterval(t);
+      if (stopped || !out.isConnected) return;
       try {
-        const s = await get(D(ctx, `/containers/${c.Id}/stats?stream=false`));
+        const s = await get(D(ctx, `/containers/${c.Id}/stats?stream=false`), { signal: ctrl.signal });
+        if (stopped || !out.isConnected) return;
         const cpu = cpuPercent(s);
         const mem = s.memory_stats || {};
         const nets = Object.values(s.networks || {});
@@ -204,14 +245,14 @@ async function containerDetail(el, { id, query, ctx }) {
           h('div', { class: 'tile' }, h('span', { class: 'tv' }, formatBytes(nets.reduce((a, n) => a + n.rx_bytes, 0))), h('span', { class: 'tl' }, 'Net RX')),
           h('div', { class: 'tile' }, h('span', { class: 'tv' }, formatBytes(nets.reduce((a, n) => a + n.tx_bytes, 0))), h('span', { class: 'tl' }, 'Net TX')),
           h('div', { class: 'tile' }, h('span', { class: 'tv' }, String(s.pids_stats?.current ?? '')), h('span', { class: 'tl' }, 'PIDs')));
-      } catch (e) { clearInterval(t); toast(e.message, 'err'); }
+        timer = setTimeout(tick, 3000);
+      } catch (e) { if (e.name !== 'AbortError' && !stopped) toast(e.message, 'err'); }
     };
-    const t = running ? setInterval(tick, 3000) : 0;
     if (running) tick();
   } else if (tab === 'console') {
     await consoleTab(body, c, ctx);
   } else if (tab === 'access') {
-    body.append(await accessSection(c.Rdockr?.ResourceControl, c.Id, RC.container, () => go(`#/containers/${c.Id}?tab=access&r=${Date.now()}`)));
+    body.append(await accessSection(c.Rdockr?.ResourceControl, c.Id, RC.container, refresh));
   }
 }
 
@@ -220,31 +261,48 @@ async function consoleTab(body, c, ctx) {
   const shell = h('select', {}, ['/bin/sh', '/bin/bash', '/bin/ash'].map((s) => h('option', { value: s }, s)));
   const user = h('input', { placeholder: 'root', size: '10' });
   const termEl = h('div', { class: 'term', 'aria-label': 'Terminal' });
-  let ws;
+  let ws = null;
+  let term = null;
+  let ro = null;
+  const cleanup = () => {
+    if (ro) { ro.disconnect(); ro = null; }
+    if (ws) { const old = ws; ws = null; old.onclose = null; old.close(); }
+    if (term) { term.dispose(); term = null; }
+  };
+  onCleanup(cleanup);
   const connect = h('button', { type: 'button', class: 'btn btn-primary' }, icon('term'), 'Connect');
-  const disconnect = h('button', { type: 'button', class: 'btn', disabled: true, onclick: () => ws && ws.close() }, 'Disconnect');
+  const disconnect = h('button', { type: 'button', class: 'btn', disabled: true, onclick: () => { ws?.close(); } }, 'Disconnect');
   body.append(h('div', { class: 'toolbar' }, h('label', { class: 'chk' }, 'Command ', shell), h('label', { class: 'chk' }, 'User ', user), connect, disconnect), termEl);
   const [{ Terminal }, { FitAddon }] = await Promise.all([import('../vendor/xterm/xterm.js'), import('../vendor/xterm/addon-fit.js')]);
   connect.onclick = async () => {
+    cleanup();
+    connect.disabled = true;
     try {
       const ex = await post(D(ctx, `/containers/${c.Id}/exec`), { AttachStdin: true, AttachStdout: true, AttachStderr: true, Tty: true, Cmd: [shell.value], User: user.value || undefined });
+      if (!termEl.isConnected) return;
       clear(termEl);
-      const term = new Terminal({ cursorBlink: true, fontFamily: 'ui-monospace, Consolas, monospace', fontSize: 13, theme: { background: getComputedStyle(document.documentElement).getPropertyValue('--code-bg').trim() || '#0f1115' } });
+      term = new Terminal({ cursorBlink: true, fontFamily: 'ui-monospace, Consolas, monospace', fontSize: 13, theme: { background: getComputedStyle(document.documentElement).getPropertyValue('--code-bg').trim() || '#0f1115' } });
       const fit = new FitAddon();
       term.loadAddon(fit);
       term.open(termEl);
       fit.fit();
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-      ws = new WebSocket(`${proto}://${location.host}/api/websocket/exec?endpointId=${ctx.env.Id}&id=${ex.Id}`);
+      const sock = (ws = new WebSocket(`${proto}://${location.host}/api/websocket/exec?endpointId=${ctx.env.Id}&id=${ex.Id}`));
+      sock.binaryType = 'arraybuffer';
       const resize = () => { fit.fit(); post(D(ctx, `/exec/${ex.Id}/resize?h=${term.rows}&w=${term.cols}`)).catch(() => {}); };
-      ws.onopen = () => { connect.disabled = true; disconnect.disabled = false; resize(); term.focus(); };
-      ws.onmessage = (e) => term.write(typeof e.data === 'string' ? e.data : new Uint8Array(e.data));
-      ws.onclose = () => { term.write('\r\n[disconnected]\r\n'); connect.disabled = false; disconnect.disabled = true; };
-      term.onData((d) => ws.readyState === 1 && ws.send(d));
-      const ro = new ResizeObserver(() => { if (!termEl.isConnected) { ro.disconnect(); ws.close(); } else if (ws.readyState === 1) resize(); });
+      sock.onopen = () => { connect.disabled = true; disconnect.disabled = false; resize(); term.focus(); };
+      sock.onmessage = (e) => term?.write(typeof e.data === 'string' ? e.data : new Uint8Array(e.data));
+      sock.onerror = () => toast('WebSocket connection error', 'err');
+      sock.onclose = () => {
+        if (ws === sock) ws = null;
+        term?.write('\r\n[disconnected]\r\n');
+        connect.disabled = false;
+        disconnect.disabled = true;
+      };
+      term.onData((d) => sock.readyState === 1 && sock.send(d));
+      ro = new ResizeObserver(() => { if (!termEl.isConnected) cleanup(); else if (sock.readyState === 1) resize(); });
       ro.observe(termEl);
-      window.addEventListener('hashchange', () => ws.close(), { once: true });
-    } catch (e) { toast(e.message, 'err'); }
+    } catch (e) { toast(e.message, 'err'); connect.disabled = false; }
   };
 }
 
@@ -263,18 +321,14 @@ async function containerNew(el, { query, ctx }) {
     cmd: h('input', { placeholder: 'optional, e.g. sleep infinity' }),
   };
   const lines = (t) => t.value.split('\n').map((s) => s.trim()).filter(Boolean);
+  const deployBtn = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Deploy the container');
   el.append(h('h1', {}, 'Create container'), h('form', { class: 'card form-grid', onsubmit: async (e) => {
     e.preventDefault();
+    deployBtn.disabled = true;
     const image = i.image.value.trim();
     try {
       if (i.pull.checked) await pullImage(ctx, image, i.reg.value);
-      const ExposedPorts = {}; const PortBindings = {};
-      for (const p of lines(i.ports)) {
-        const [hostPart, cont] = p.includes(':') ? [p.slice(0, p.lastIndexOf(':')), p.slice(p.lastIndexOf(':') + 1)] : ['', p];
-        const key = cont.includes('/') ? cont : `${cont}/tcp`;
-        ExposedPorts[key] = {};
-        PortBindings[key] = [{ HostPort: hostPart }];
-      }
+      const { ExposedPorts, PortBindings } = parsePorts(lines(i.ports));
       const body = { Image: image, Env: lines(i.env), ExposedPorts, HostConfig: { PortBindings, Binds: lines(i.vols), RestartPolicy: { Name: i.restart.value } } };
       if (i.cmd.value.trim()) body.Cmd = i.cmd.value.trim().split(/\s+/);
       const name = i.name.value.trim();
@@ -282,19 +336,18 @@ async function containerNew(el, { query, ctx }) {
       await post(D(ctx, `/containers/${res.Id}/start`));
       toast('Container started');
       go(`#/containers/${res.Id}`);
-    } catch (err) { toast(err.message, 'err'); }
+    } catch (err) { toast(err.message, 'err'); deployBtn.disabled = false; }
   } },
   field('Image', i.image), field('Registry', i.reg), h('label', { class: 'chk' }, i.pull, 'Always pull the image'),
   field('Name', i.name), field('Published ports (host:container)', i.ports), field('Environment variables', i.env),
   field('Volumes / binds', i.vols), field('Restart policy', i.restart), field('Command', i.cmd),
-  h('div', { class: 'actions' }, h('button', { type: 'submit', class: 'btn btn-primary' }, 'Deploy the container'), h('a', { class: 'btn', href: '#/containers' }, 'Cancel'))));
+  h('div', { class: 'actions' }, deployBtn, h('a', { class: 'btn', href: '#/containers' }, 'Cancel'))));
 }
 
 /** Pulls an image; registryId goes in X-Registry-Auth. Waits for the stream to end. */
 async function pullImage(ctx, image, registryId) {
-  const at = image.lastIndexOf(':');
-  const [name, tag] = at > image.lastIndexOf('/') ? [image.slice(0, at), image.slice(at + 1)] : [image, 'latest'];
-  const headers = registryId ? { 'X-Registry-Auth': btoa(JSON.stringify({ registryId: Number(registryId) })) } : {};
+  const { name, tag } = parseImageRef(image);
+  const headers = registryId ? { 'X-Registry-Auth': encodeUtf8Base64(JSON.stringify({ registryId: Number(registryId) })) } : {};
   const res = await api('POST', D(ctx, `/images/create?fromImage=${encodeURIComponent(name)}&tag=${encodeURIComponent(tag)}`), undefined, { headers, raw: true });
   const text = await res.text();
   const errLine = text.split('\n').map((l) => { try { return JSON.parse(l); } catch { return {}; } }).find((l) => l.error);
@@ -304,7 +357,7 @@ async function pullImage(ctx, image, registryId) {
 // ---------- Images / volumes / networks ----------
 function images(el, { ctx }) {
   if (needEnv(el, ctx)) return;
-  listPage(el, {
+  const page = listPage(el, {
     title: 'Images',
     load: async () => {
       const [ims, cs] = await Promise.all([get(D(ctx, '/images/json')), get(D(ctx, '/containers/json?all=1'))]);
@@ -321,25 +374,25 @@ function images(el, { ctx }) {
     ],
     views: [{ label: 'By Usage', group: (r) => (r._used ? 'In use' : 'Unused') }, { label: 'By Size', sort: (a, b) => b.Size - a.Size },
       { label: 'Alphabetically', sort: (a, b) => a._tag.localeCompare(b._tag) }],
-    create: { label: 'Pull image', onClick: () => pullModal(ctx) },
-    remove: (rows) => Promise.all(rows.map((r) => del(D(ctx, `/images/${r.Id}?force=false`)))),
-    actions: [{ label: 'Run', icon: 'play', run: ([r]) => go(`#/containers/new?image=${encodeURIComponent(r._tag)}`) }],
+    create: { label: 'Pull image', onClick: () => pullModal(ctx, page.reload) },
+    remove: (rows) => runAll(rows, (r) => del(D(ctx, `/images/${r.Id}?force=false`)), 'Delete'),
+    actions: [{ label: 'Run', icon: 'play', run: ([r]) => { go(`#/containers/new?image=${encodeURIComponent(r._tag === '<none>' ? r.Id : r._tag)}`); return false; } }],
   });
 }
 
-async function pullModal(ctx) {
+async function pullModal(ctx, onDone) {
   const regs = await get('/api/registries').catch(() => []);
   formModal('Pull image', [
     { name: 'image', label: 'Image', required: true, hint: 'e.g. nginx:alpine' },
     { name: 'reg', label: 'Registry', options: [['', 'Docker Hub (anonymous)'], ...regs.map((r) => [r.Id, `${r.Name} (${r.URL})`])] },
-  ], async (v) => { toast(`Pulling ${v.image}…`); await pullImage(ctx, v.image.trim(), v.reg); }, 'Pull');
+  ], async (v) => { toast(`Pulling ${v.image}…`); await pullImage(ctx, v.image.trim(), v.reg); onDone?.(); }, 'Pull');
 }
 
 function volumes(el, { ctx }) {
   if (needEnv(el, ctx)) return;
-  listPage(el, {
+  const page = listPage(el, {
     title: 'Volumes',
-    load: async () => (await get(D(ctx, '/volumes'))).Volumes.map((v, i) => ({ ...v, _ref: i + 1 })) ,
+    load: async () => ((await get(D(ctx, '/volumes'))).Volumes || []).map((v, i) => ({ ...v, _ref: i + 1 })),
     rowId: (r) => r.Name,
     columns: [
       { key: 'Name', label: 'Name', render: (r) => nameCell(r.Name.length > 40 ? `${r.Name.slice(0, 24)}…` : r.Name, `#/volumes/${encodeURIComponent(r.Name)}`), text: (r) => r.Name },
@@ -350,8 +403,8 @@ function volumes(el, { ctx }) {
     ],
     views: [{ label: 'By Stack', group: stackOf, none: 'No stack' }, { label: 'Alphabetically', sort: (a, b) => a.Name.localeCompare(b.Name) }],
     create: { onClick: () => formModal('Create volume', [{ name: 'Name', label: 'Name', required: true }, { name: 'Driver', label: 'Driver', value: 'local' }],
-      (v) => post(D(ctx, '/volumes/create'), v).then(() => go(`#/volumes?r=${Date.now()}`))) },
-    remove: (rows) => Promise.all(rows.map((r) => del(D(ctx, `/volumes/${encodeURIComponent(r.Name)}`)))),
+      (v) => post(D(ctx, '/volumes/create'), v).then(() => page.reload())) },
+    remove: (rows) => runAll(rows, (r) => del(D(ctx, `/volumes/${encodeURIComponent(r.Name)}`)), 'Delete'),
     open: (r) => go(`#/volumes/${encodeURIComponent(r.Name)}`),
   });
 }
@@ -359,7 +412,7 @@ function volumes(el, { ctx }) {
 function networks(el, { ctx }) {
   if (needEnv(el, ctx)) return;
   const builtin = ['bridge', 'host', 'none', 'ingress', 'docker_gwbridge'];
-  listPage(el, {
+  const page = listPage(el, {
     title: 'Networks',
     load: async () => (await get(D(ctx, '/networks'))).map((n, i) => ({ ...n, _ref: i + 1 })),
     rowId: (r) => r.Id,
@@ -374,15 +427,19 @@ function networks(el, { ctx }) {
     views: [{ label: 'By Driver', group: (r) => r.Driver }, { label: 'By Stack', group: stackOf, none: 'No stack' }, { label: 'Alphabetically', sort: (a, b) => a.Name.localeCompare(b.Name) }],
     create: { onClick: () => formModal('Create network', [{ name: 'Name', label: 'Name', required: true },
       { name: 'Driver', label: 'Driver', options: [['bridge', 'bridge'], ['overlay', 'overlay'], ['macvlan', 'macvlan']] }],
-    (v) => post(D(ctx, '/networks/create'), { ...v, CheckDuplicate: true }).then(() => go(`#/networks?r=${Date.now()}`))) },
-    remove: (rows) => Promise.all(rows.filter((r) => !builtin.includes(r.Name)).map((r) => del(D(ctx, `/networks/${r.Id}`)))),
+    (v) => post(D(ctx, '/networks/create'), { ...v, CheckDuplicate: true }).then(() => page.reload())) },
+    remove: (rows) => {
+      const targets = rows.filter((r) => !builtin.includes(r.Name));
+      if (!targets.length) { toast('Built-in networks cannot be deleted.', 'err'); return false; }
+      return runAll(targets, (r) => del(D(ctx, `/networks/${r.Id}`)), 'Delete');
+    },
     open: (r) => go(`#/networks/${r.Id}`),
   });
 }
 
 /** Detail page of a volume, network, secret or config: summary, access control, raw JSON. */
 function dockerDetail(kind) {
-  return async (el, { id, ctx }) => {
+  const render = async (el, { id, ctx }) => {
     if (needEnv(el, ctx)) return;
     // Secrets and configs carry their control only in the list (the engine's inspect is not decorated).
     const obj = ['secrets', 'configs'].includes(kind)
@@ -395,12 +452,14 @@ function dockerDetail(kind) {
     const kv = kind === 'volumes' ? [['Driver', obj.Driver], ['Mount point', obj.Mountpoint], ['Created', obj.CreatedAt], ['Stack', stackOf(obj)]]
       : kind === 'networks' ? [['ID', shortId(obj.Id)], ['Driver', obj.Driver], ['Scope', obj.Scope], ['Subnet', (obj.IPAM?.Config || []).map((c) => c.Subnet).join(', ')], ['Containers', Object.keys(obj.Containers || {}).length]]
         : [['ID', shortId(obj.ID)], ['Created', new Date(obj.CreatedAt).toLocaleString()], ['Updated', new Date(obj.UpdatedAt).toLocaleString()]];
+    const reload = async () => { el.replaceChildren(); await render(el, { id, ctx }); };
     el.append(h('div', { class: 'detail-head' }, h('h1', {}, name), pill(kind.slice(0, -1), 'grey'), h('span', { class: 'grow' }), h('a', { class: 'btn', href: `#/${kind}` }, 'Back to list')),
       h('div', { class: 'cols' },
         h('section', { class: 'widget' }, h('h2', {}, 'Summary'), h('dl', { class: 'kv' }, kv.flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, String(v || '—'))]))),
-        await accessSection(obj.Rdockr?.ResourceControl, rid, type, () => go(`#/${kind}/${encodeURIComponent(id)}?r=${Date.now()}`))),
+        await accessSection(obj.Rdockr?.ResourceControl, rid, type, reload)),
       h('details', {}, h('summary', {}, 'Raw JSON'), json(obj)));
   };
+  return render;
 }
 
 // ---------- Stacks ----------
@@ -434,21 +493,24 @@ async function stackEditor(el, { id, query, ctx }) {
   const isNew = id === undefined;
   let stack = null; let content = SAMPLE;
   if (!isNew) {
-    stack = await get(`/api/stacks/${id}`);
-    content = (await get(`/api/stacks/${id}/file`)).StackFileContent;
+    const enc = encodeURIComponent(id);
+    stack = await get(`/api/stacks/${enc}`);
+    content = (await get(`/api/stacks/${enc}/file`)).StackFileContent;
   } else if (query.template) {
-    content = (await get(`/api/custom_templates/${query.template}/file`)).FileContent;
+    content = (await get(`/api/custom_templates/${encodeURIComponent(query.template)}/file`)).FileContent;
   }
   const name = h('input', { required: true, value: stack?.Name || '', disabled: !isNew, pattern: '[a-z0-9][a-z0-9_\\-]*', title: 'lowercase letters, digits, - and _' });
   const editor = h('textarea', { class: 'mono editor', rows: '24', spellcheck: 'false', 'aria-label': 'Compose file' }, content);
   editor.addEventListener('keydown', (e) => {
-    if (e.key === 'Tab') { e.preventDefault(); editor.setRangeText('  ', editor.selectionStart, editor.selectionEnd, 'end'); }
+    if (e.key === 'Tab' && !e.shiftKey) { e.preventDefault(); editor.setRangeText('  ', editor.selectionStart, editor.selectionEnd, 'end'); }
   });
   const env = h('textarea', { class: 'mono', rows: '3', placeholder: 'KEY=value' }, (stack?.Env || []).map((e) => `${e.name}=${e.value}`).join('\n'));
-  const envList = () => env.value.split('\n').filter((l) => l.includes('=')).map((l) => ({ name: l.slice(0, l.indexOf('=')).trim(), value: l.slice(l.indexOf('=') + 1) }));
+  const envList = () => parseEnvText(env.value);
   const swarm = ctx.info?.Swarm?.LocalNodeState === 'active';
+  const submitBtn = h('button', { type: 'submit', class: 'btn btn-primary' }, isNew ? 'Deploy the stack' : 'Update the stack');
   el.append(h('h1', {}, isNew ? 'Create stack' : `Stack ${stack.Name}`), h('form', { class: 'card', onsubmit: async (e) => {
     e.preventDefault();
+    submitBtn.disabled = true;
     try {
       if (isNew) {
         const kind = swarm ? 'swarm' : 'standalone';
@@ -458,15 +520,17 @@ async function stackEditor(el, { id, query, ctx }) {
         toast('Stack deployed');
         go(`#/stacks/${s.Id}`);
       } else {
-        await put(`/api/stacks/${id}?endpointId=${ctx.env.Id}`, { StackFileContent: editor.value, Env: envList(), Prune: false });
+        await put(`/api/stacks/${encodeURIComponent(id)}?endpointId=${ctx.env.Id}`, { StackFileContent: editor.value, Env: envList(), Prune: false });
         toast('Stack updated');
+        submitBtn.disabled = false;
       }
-    } catch (err) { toast(err.message, 'err'); }
-  } }, field('Name', name), field('Compose file', editor, 'Tab inserts two spaces.'), field('Environment variables', env),
-  h('div', { class: 'actions' }, h('button', { type: 'submit', class: 'btn btn-primary' }, isNew ? 'Deploy the stack' : 'Update the stack'), h('a', { class: 'btn', href: '#/stacks' }, 'Cancel'))));
+    } catch (err) { toast(err.message, 'err'); submitBtn.disabled = false; }
+  } }, field('Name', name), field('Compose file', editor, 'Tab inserts two spaces; Shift+Tab moves focus out.'), field('Environment variables', env),
+  h('div', { class: 'actions' }, submitBtn, h('a', { class: 'btn', href: '#/stacks' }, 'Cancel'))));
   if (!isNew) {
-    const cs = (await get(D(ctx, '/containers/json?all=1'))).filter((c) => stackOf(c) === stack.Name);
-    el.append(await accessSection(stack.ResourceControl, `${stack.EndpointId}_${stack.Name}`, RC.stack, () => go(`#/stacks/${id}?r=${Date.now()}`)));
+    const cs = (await get(docker(stack.EndpointId, '/containers/json?all=1'))).filter((c) => stackOf(c) === stack.Name);
+    const reload = async () => { el.replaceChildren(); await stackEditor(el, { id, query, ctx }); };
+    el.append(await accessSection(stack.ResourceControl, `${stack.EndpointId}_${stack.Name}`, RC.stack, reload));
     el.append(h('section', { class: 'card', 'aria-label': 'Stack containers' }, h('h2', {}, 'Containers'),
       cs.length ? h('ul', { class: 'envlist' }, cs.map((c) => h('li', {}, stateCell(containerState(c)), h('a', { class: 'rname', href: `#/containers/${c.Id}` }, containerName(c)))))
         : h('p', { class: 'muted' }, 'No containers.')));
@@ -476,15 +540,23 @@ async function stackEditor(el, { id, query, ctx }) {
 // ---------- Events / log ----------
 function events(el, { ctx }) {
   if (needEnv(el, ctx)) return;
-  listPage(el, {
+  let winSec = 3600;
+  const winSel = h('select', { 'aria-label': 'Event window' },
+    [['3600', 'Last 1 hour'], ['21600', 'Last 6 hours'], ['86400', 'Last 24 hours']].map(([v, l]) => h('option', { value: v, selected: Number(v) === winSec }, l)));
+  const host = h('div');
+  const winBar = h('div', { class: 'toolbar' }, h('label', { class: 'chk' }, 'Window ', winSel));
+  el.append(host);
+  const page = listPage(host, {
     title: 'Events',
     load: async () => {
       const now = Math.floor(Date.now() / 1000);
-      return parseEvents(await get(D(ctx, `/events?since=${now - 86400}&until=${now}`))).reverse().map((e, i) => ({ ...e, _k: `${e.timeNano}-${i}`, _ref: i + 1 }));
+      return parseEvents(await get(D(ctx, `/events?since=${now - winSec}&until=${now}`)), 500)
+        .reverse()
+        .map((e, i) => ({ ...e, _k: `${e.timeNano}-${i}`, _ref: i + 1, _t: new Date(e.time * 1000).toLocaleString() }));
     },
     rowId: (r) => r._k,
     columns: [
-      { key: 'time', label: 'Time', render: (r) => new Date(r.time * 1000).toLocaleString(), text: (r) => new Date(r.time * 1000).toLocaleString() },
+      { key: '_t', label: 'Time' },
       { key: 'Type', label: 'Type', render: (r) => pill(r.Type, 'grey') },
       { key: 'Action', label: 'Action', render: (r) => h('strong', {}, r.Action) },
       { key: 'actor', label: 'Object', render: (r) => r.Actor?.Attributes?.name || shortId(r.Actor?.ID), text: (r) => r.Actor?.Attributes?.name || r.Actor?.ID },
@@ -492,6 +564,8 @@ function events(el, { ctx }) {
     ],
     views: [{ label: 'Newest first' }, { label: 'By Type', group: (r) => r.Type }],
   });
+  host.querySelector('.page-head')?.after(winBar);
+  winSel.onchange = () => { winSec = Number(winSel.value); page.reload(); };
 }
 
 function activity(el) {
@@ -530,18 +604,18 @@ function swarmList(kind) {
         { key: 'av', label: 'Availability', text: (r) => r.Spec.Availability, render: (r) => r.Spec.Availability },
         { key: 'eng', label: 'Engine', text: (r) => r.Description.Engine?.EngineVersion, render: (r) => r.Description.Engine?.EngineVersion }] },
       configs: { columns: [{ key: 'name', label: 'Name', render: (r) => nameCell(r.Spec.Name, `#/configs/${r.ID}`), text: (r) => r.Spec.Name },
-        { key: 'CreatedAt', label: 'Created', render: (r) => new Date(r.CreatedAt).toLocaleString() }] },
+        { key: 'CreatedAt', label: 'Created', render: (r) => new Date(r.CreatedAt).toLocaleString(), text: (r) => new Date(r.CreatedAt).toLocaleString() }] },
       secrets: { columns: [{ key: 'name', label: 'Name', render: (r) => nameCell(r.Spec.Name, `#/secrets/${r.ID}`), text: (r) => r.Spec.Name },
-        { key: 'CreatedAt', label: 'Created', render: (r) => new Date(r.CreatedAt).toLocaleString() }] },
+        { key: 'CreatedAt', label: 'Created', render: (r) => new Date(r.CreatedAt).toLocaleString(), text: (r) => new Date(r.CreatedAt).toLocaleString() }] },
     }[kind];
-    listPage(el, {
-      title: kind,
+    const page = listPage(el, {
+      title: kind[0].toUpperCase() + kind.slice(1),
       load: () => get(D(ctx, `/${kind}`)),
       rowId: (r) => r.ID,
       ...cfg,
       create: kind === 'configs' || kind === 'secrets' ? { onClick: () => formModal(`Create ${kind.slice(0, -1)}`, [{ name: 'Name', label: 'Name', required: true }, { name: 'Data', label: 'Content', type: 'textarea' }],
-        (v) => post(D(ctx, `/${kind}/create`), { Name: v.Name, Data: btoa(unescape(encodeURIComponent(v.Data))) }).then(() => go(`#/${kind}?r=${Date.now()}`))) } : undefined,
-      remove: kind === 'nodes' ? undefined : (rows) => Promise.all(rows.map((r) => del(D(ctx, `/${kind}/${r.ID}`)))),
+        (v) => post(D(ctx, `/${kind}/create`), { Name: v.Name, Data: encodeUtf8Base64(v.Data) }).then(() => page.reload())) } : undefined,
+      remove: kind === 'nodes' ? undefined : (rows) => runAll(rows, (r) => del(D(ctx, `/${kind}/${r.ID}`)), 'Delete'),
       open: kind === 'configs' || kind === 'secrets' ? (r) => go(`#/${kind}/${r.ID}`) : undefined,
     });
   };
@@ -555,7 +629,7 @@ function k8sList(kind) {
     const meta = (r) => r.metadata || {};
     listPage(el, kind === 'namespaces' ? {
       title: 'Namespaces',
-      load: async () => (await get(K('/api/v1/namespaces'))).items,
+      load: async () => (await get(K('/api/v1/namespaces'))).items || [],
       rowId: (r) => meta(r).uid,
       columns: [
         { key: 'st', label: 'Status', render: (r) => stateCell(r.status?.phase === 'Active' ? 'running' : 'stopped', r.status?.phase || ''), text: (r) => r.status?.phase },
@@ -564,14 +638,14 @@ function k8sList(kind) {
         { key: 'created', label: 'Created', text: (r) => meta(r).creationTimestamp, render: (r) => new Date(meta(r).creationTimestamp).toLocaleString() }],
     } : {
       title: 'Applications',
-      load: async () => (await get(K('/apis/apps/v1/deployments'))).items,
+      load: async () => (await get(K('/apis/apps/v1/deployments'))).items || [],
       rowId: (r) => meta(r).uid,
       columns: [
-        { key: 'st', label: 'Status', render: (r) => stateCell((r.status?.readyReplicas || 0) >= (r.spec?.replicas || 0) ? 'running' : 'failed'), text: (r) => `${r.status?.readyReplicas || 0}/${r.spec?.replicas}` },
+        { key: 'st', label: 'Status', render: (r) => { const want = r.spec?.replicas ?? 1; return stateCell(want === 0 ? 'stopped' : (r.status?.readyReplicas || 0) >= want ? 'running' : 'failed'); }, text: (r) => `${r.status?.readyReplicas || 0}/${r.spec?.replicas ?? 1}` },
         { key: 'name', label: 'Name', render: (r) => nameCell(meta(r).name, `#/k8s/applications/${encodeURIComponent(meta(r).namespace)}/${encodeURIComponent(meta(r).name)}`), text: (r) => meta(r).name },
         { key: 'ns', label: 'Namespace', render: (r) => pill(meta(r).namespace, 'grey'), text: (r) => meta(r).namespace },
         { key: 'img', label: 'Image', text: (r) => (r.spec?.template?.spec?.containers || []).map((c) => c.image).join(' '), render: (r) => (r.spec?.template?.spec?.containers || []).map((c) => c.image).join(', ') },
-        { key: 'rep', label: 'Replicas', num: true, text: (r) => `${r.status?.readyReplicas || 0}/${r.spec?.replicas}`, render: (r) => `${r.status?.readyReplicas || 0}/${r.spec?.replicas}` }],
+        { key: 'rep', label: 'Replicas', num: true, text: (r) => `${r.status?.readyReplicas || 0}/${r.spec?.replicas ?? 1}`, render: (r) => `${r.status?.readyReplicas || 0}/${r.spec?.replicas ?? 1}` }],
       views: [{ label: 'By Namespace', group: (r) => meta(r).namespace }, { label: 'Alphabetically', sort: (a, b) => meta(a).name.localeCompare(meta(b).name) }],
       open: (r) => go(`#/k8s/applications/${encodeURIComponent(meta(r).namespace)}/${encodeURIComponent(meta(r).name)}`),
     });
@@ -585,13 +659,13 @@ async function k8sAppDetail(el, { ns, name, ctx }) {
   const nsp = `/namespaces/${encodeURIComponent(ns)}`;
   const d = await get(K(`/apis/apps/v1${nsp}/deployments/${encodeURIComponent(name)}`));
   const sel = Object.entries(d.spec?.selector?.matchLabels || {}).map(([k, v]) => `${k}=${v}`).join(',');
-  const pods = sel ? (await get(K(`/api/v1${nsp}/pods?labelSelector=${encodeURIComponent(sel)}`))).items : [];
+  const pods = sel ? ((await get(K(`/api/v1${nsp}/pods?labelSelector=${encodeURIComponent(sel)}`))).items || []) : [];
   const ready = d.status?.readyReplicas || 0;
-  const want = d.spec?.replicas ?? 0;
+  const want = d.spec?.replicas ?? 1;
   const conts = d.spec?.template?.spec?.containers || [];
   const table = (head, rows) => h('table', { class: 'grid' }, h('thead', {}, h('tr', {}, head.map((t) => h('th', {}, t)))),
     h('tbody', {}, rows.map((r) => h('tr', {}, r.map((c) => h('td', {}, c))))));
-  el.append(h('div', { class: 'detail-head' }, stateCell(ready >= want ? 'running' : 'failed'), h('h1', {}, name), pill(ns, 'grey'), pill('Deployment', 'violet'),
+  el.append(h('div', { class: 'detail-head' }, stateCell(want === 0 ? 'stopped' : ready >= want ? 'running' : 'failed'), h('h1', {}, name), pill(ns, 'grey'), pill('Deployment', 'violet'),
     h('span', { class: 'grow' }), h('a', { class: 'btn', href: '#/k8s/applications' }, 'Back to list')),
   h('div', { class: 'cols' },
     h('section', { class: 'widget' }, h('h2', {}, 'Summary'), h('dl', { class: 'kv' }, [
@@ -612,7 +686,7 @@ async function k8sAppDetail(el, { ns, name, ctx }) {
 const untrusted = (r) => ([4, 7].includes(r.Type) ? r.UserTrusted !== true : r.UserTrusted === false);
 function environments(el, { ctx }) {
   let groups = []; let tags = [];
-  listPage(el, {
+  const page = listPage(el, {
     title: 'Environments',
     load: async () => {
       [groups, tags] = await Promise.all([get('/api/endpoint_groups').catch(() => []), get('/api/tags').catch(() => [])]);
@@ -634,37 +708,43 @@ function environments(el, { ctx }) {
       { name: 'Name', label: 'Name', required: true },
       { name: 'URL', label: 'URL', required: true, value: 'tcp://', hint: 'tcp://host:2375, or unix:///var/run/docker.sock' },
       { name: 'GroupID', label: 'Group', options: groups.map((g) => [g.Id, g.Name]) }],
-    (v) => { const f = new FormData(); f.set('Name', v.Name); f.set('URL', v.URL); f.set('EndpointCreationType', '1'); f.set('GroupID', v.GroupID || '1'); return post('/api/endpoints', f).then(() => go(`#/environments?r=${Date.now()}`)); }) },
-    edit: (r) => formModal(`Edit ${r.Name}`, [{ name: 'Name', label: 'Name', value: r.Name, required: true }, { name: 'URL', label: 'URL', value: r.URL },
+    (v) => { const f = new FormData(); f.set('Name', v.Name); f.set('URL', v.URL); f.set('EndpointCreationType', '1'); f.set('GroupID', v.GroupID || '1'); return post('/api/endpoints', f).then(async () => { await refreshEnv(); page.reload(); }); }) },
+    edit: (r) => formModal(`Edit ${r.Name}`, [{ name: 'Name', label: 'Name', value: r.Name, required: true }, { name: 'URL', label: 'URL', value: r.URL, disabled: true, hint: 'URL cannot be changed after creation.' },
       { name: 'GroupID', label: 'Group', value: r.GroupId, options: groups.map((g) => [g.Id, g.Name]) }],
-    (v) => put(`/api/endpoints/${r.Id}`, { Name: v.Name, URL: v.URL, GroupID: Number(v.GroupID) }).then(() => go(`#/environments?r=${Date.now()}`)), 'Save'),
-    remove: (rows) => Promise.all(rows.map((r) => del(`/api/endpoints/${r.Id}`))),
-    actions: [{ label: 'Use', icon: 'play', run: ([r]) => { localStorage.setItem('rdockr.env', r.Id); go('#/dashboard'); } },
-      { label: 'Access', icon: 'key', run: ([r]) => policyModal('/api/endpoints', r, () => go(`#/environments?r=${Date.now()}`)) },
+    (v) => put(`/api/endpoints/${r.Id}`, { Name: v.Name, GroupID: Number(v.GroupID) }).then(async () => { await refreshEnv(); page.reload(); }), 'Save'),
+    remove: (rows) => runAll(rows, (r) => del(`/api/endpoints/${r.Id}`), 'Delete').then(async (ok) => { await refreshEnv(); return ok; }),
+    actions: [{ label: 'Use', icon: 'play', run: ([r]) => { switchEnv(r.Id); return false; } },
+      { label: 'Access', icon: 'key', run: ([r]) => { policyModal('/api/endpoints', r, () => page.reload()); return false; } },
       // Edge environments start untrusted: no tunnel until an admin trusts the bound agent.
-      { label: 'Trust', icon: 'check', run: ([r]) => put(`/api/endpoints/${r.Id}`, { UserTrusted: true }).then(() => go(`#/environments?r=${Date.now()}`)) }],
+      { label: 'Trust', icon: 'check', run: ([r]) => put(`/api/endpoints/${r.Id}`, { UserTrusted: true }).then(() => refreshEnv()) }],
   });
 }
 
-const simpleCrud = (title, url, idKey, cols, createFields, toBody = (v) => v, extra = {}) => (el) => listPage(el, {
-  title,
-  load: () => get(url),
-  rowId: (r) => String(r[idKey]),
-  columns: [...cols, { key: idKey, label: 'Ref.', num: true }],
-  create: createFields && { onClick: () => formModal(`Create ${title.toLowerCase().replace(/s$/, '')}`, createFields, (v) => post(url, toBody(v)).then(() => go(`${location.hash.split('?')[0]}?r=${Date.now()}`))) },
-  remove: (rows) => Promise.all(rows.map((r) => del(`${url}/${r[idKey]}`))),
-  ...extra,
-});
+const simpleCrud = (title, url, idKey, cols, createFields, toBody = (v) => v, extra = {}) => (el, routeCtx) => {
+  const fields = typeof createFields === 'function' ? createFields(routeCtx) : createFields;
+  let page;
+  const x = typeof extra === 'function' ? extra(() => page) : extra;
+  page = listPage(el, {
+    title,
+    load: () => get(url),
+    rowId: (r) => String(r[idKey]),
+    columns: [...cols, { key: idKey, label: 'Ref.', num: true }],
+    create: fields && { onClick: () => formModal(`Create ${title.toLowerCase().replace(/s$/, '')}`, fields, (v) => post(url, toBody(v)).then(() => page.reload())) },
+    remove: (rows) => runAll(rows, (r) => del(`${url}/${r[idKey]}`), 'Delete'),
+    ...x,
+  });
+  return page;
+};
 
 const groupsPage = simpleCrud('Groups', '/api/endpoint_groups', 'Id', [{ key: 'Name', label: 'Name', render: (r) => h('strong', {}, r.Name) }, { key: 'Description', label: 'Description' }],
   [{ name: 'Name', label: 'Name', required: true }, { name: 'Description', label: 'Description' }], undefined,
-  { actions: [{ label: 'Access', icon: 'key', run: ([r]) => policyModal('/api/endpoint_groups', r, () => go(`#/groups?r=${Date.now()}`)) }] });
+  (getPage) => ({ actions: [{ label: 'Access', icon: 'key', run: ([r]) => { policyModal('/api/endpoint_groups', r, () => getPage()?.reload()); return false; } }] }));
 const tagsPage = simpleCrud('Tags', '/api/tags', 'ID', [{ key: 'Name', label: 'Name', render: (r) => pill(r.Name, 'green') }], [{ name: 'Name', label: 'Name', required: true }]);
 const ROLE = { 1: 'administrator', 2: 'standard user' };
 const usersPage = simpleCrud('Users', '/api/users', 'Id', [
   { key: 'Username', label: 'Username', render: (r) => h('strong', {}, r.Username) },
   { key: 'Role', label: 'Role', render: (r) => pill(ROLE[r.Role] || r.Role, r.Role === 1 ? 'violet' : 'grey'), text: (r) => ROLE[r.Role] }],
-[{ name: 'Username', label: 'Username', required: true }, { name: 'Password', label: 'Password', type: 'password', required: true, hint: 'At least 12 characters.' },
+({ ctx }) => [{ name: 'Username', label: 'Username', required: true }, { name: 'Password', label: 'Password', type: 'password', required: true, hint: `At least ${ctx.passwordLen || 12} characters.` },
   { name: 'Role', label: 'Role', options: [[2, 'Standard user'], [1, 'Administrator']] }], (v) => ({ ...v, Role: Number(v.Role) }));
 const teamsPage = simpleCrud('Teams', '/api/teams', 'Id', [{ key: 'Name', label: 'Name', render: (r) => nameCell(r.Name, `#/teams/${r.Id}`) }], [{ name: 'Name', label: 'Name', required: true }],
   undefined, { open: (r) => go(`#/teams/${r.Id}`), edit: (r) => go(`#/teams/${r.Id}`) });
@@ -705,20 +785,21 @@ function appTemplates(el) {
 
 }
 
-const customTemplates = (el) => listPage(el, {
-  title: 'Custom templates',
-  load: () => get('/api/custom_templates'),
-  rowId: (r) => String(r.Id),
-  columns: [{ key: 'Title', label: 'Title', render: (r) => h('strong', {}, r.Title) }, { key: 'Description', label: 'Description' },
-    { key: 'Type', label: 'Type', render: (r) => pill(r.Type === 1 ? 'swarm' : 'compose', 'green'), text: (r) => (r.Type === 1 ? 'swarm' : 'compose') }, { key: 'Id', label: 'Ref.', num: true }],
-  create: { onClick: () => formModal('Create custom template', [{ name: 'Title', label: 'Title', required: true }, { name: 'Description', label: 'Description', required: true },
-    { name: 'FileContent', label: 'Compose file', type: 'textarea', value: SAMPLE }],
-  (v) => post('/api/custom_templates/create/string', { ...v, Note: '', Logo: '', Platform: 1, Type: 2 }).then(() => go(`#/custom-templates?r=${Date.now()}`))) },
-  remove: (rows) => Promise.all(rows.map((r) => del(`/api/custom_templates/${r.Id}`))),
-  actions: [{ label: 'Deploy', icon: 'play', run: ([r]) => go(`#/stacks/new?template=${r.Id}`) }],
-  open: (r) => go(`#/stacks/new?template=${r.Id}`),
-
-});
+const customTemplates = (el) => {
+  const page = listPage(el, {
+    title: 'Custom templates',
+    load: () => get('/api/custom_templates'),
+    rowId: (r) => String(r.Id),
+    columns: [{ key: 'Title', label: 'Title', render: (r) => h('strong', {}, r.Title) }, { key: 'Description', label: 'Description' },
+      { key: 'Type', label: 'Type', render: (r) => pill(r.Type === 1 ? 'swarm' : 'compose', 'green'), text: (r) => (r.Type === 1 ? 'swarm' : 'compose') }, { key: 'Id', label: 'Ref.', num: true }],
+    create: { onClick: () => formModal('Create custom template', [{ name: 'Title', label: 'Title', required: true }, { name: 'Description', label: 'Description', required: true },
+      { name: 'FileContent', label: 'Compose file', type: 'textarea', value: SAMPLE }],
+    (v) => post('/api/custom_templates/create/string', { ...v, Note: '', Logo: '', Platform: 1, Type: 2 }).then(() => page.reload())) },
+    remove: (rows) => runAll(rows, (r) => del(`/api/custom_templates/${r.Id}`), 'Delete'),
+    actions: [{ label: 'Deploy', icon: 'play', run: ([r]) => { go(`#/stacks/new?template=${r.Id}`); return false; } }],
+    open: (r) => go(`#/stacks/new?template=${r.Id}`),
+  });
+};
 
 // ---------- Settings ----------
 async function settingsGeneral(el) {
@@ -728,14 +809,13 @@ async function settingsGeneral(el) {
     UserSessionTimeout: h('input', { value: s.UserSessionTimeout || '' }),
     TemplatesURL: h('input', { type: 'url', value: s.TemplatesURL || '' }),
     LogoURL: h('input', { value: s.LogoURL || '' }),
-    EnableTelemetry: h('input', { type: 'checkbox', checked: !!s.EnableTelemetry }),
   };
   el.append(h('h1', {}, 'Settings'), h('form', { class: 'card form-grid', onsubmit: async (e) => {
     e.preventDefault();
-    const body = Object.fromEntries(Object.entries(inputs).map(([k, i]) => [k, i.type === 'checkbox' ? i.checked : i.value]));
+    const body = Object.fromEntries(Object.entries(inputs).map(([k, i]) => [k, i.value]));
     try { await put('/api/settings', body); toast('Settings saved'); } catch (err) { toast(err.message, 'err'); }
   } }, field('Snapshot interval', inputs.SnapshotInterval, 'e.g. 5m'), field('Session lifetime', inputs.UserSessionTimeout, 'e.g. 8h'),
-  field('App templates URL', inputs.TemplatesURL), field('Logo URL', inputs.LogoURL), h('label', { class: 'chk' }, inputs.EnableTelemetry, 'Allow anonymous statistics'),
+  field('App templates URL', inputs.TemplatesURL), field('Logo URL', inputs.LogoURL),
   h('div', { class: 'actions' }, h('button', { type: 'submit', class: 'btn btn-primary' }, 'Save settings'))));
 }
 
@@ -785,10 +865,10 @@ function settingsFields(src, specs, teams) {
   return { nodes: inputs.map((x) => x.node), read };
 }
 
-async function settingsAuth(el) {
+async function settingsAuth(el, { ctx }) {
   const [s, teams] = await Promise.all([get('/api/settings'), get('/api/teams').catch(() => [])]);
   const method = h('select', {}, [[1, 'Internal'], [2, 'LDAP'], [3, 'OAuth']].map(([v, l]) => h('option', { value: v, selected: s.AuthenticationMethod === v }, l)));
-  const len = h('input', { type: 'number', min: '1', value: s.InternalAuthSettings?.RequiredPasswordLength || 12 });
+  const len = h('input', { type: 'number', min: '1', max: '72', required: true, value: s.InternalAuthSettings?.RequiredPasswordLength || 12 });
   const ldap = settingsFields(s.LDAPSettings, LDAP_FIELDS, teams);
   const oauth = settingsFields(s.OAuthSettings, OAUTH_FIELDS, teams);
   const ldapBox = h('fieldset', { class: 'picker' }, h('legend', {}, 'LDAP'), ldap.nodes,
@@ -796,7 +876,12 @@ async function settingsAuth(el) {
       try { await post('/api/ldap/check', { LDAPSettings: ldap.read() }); toast('LDAP connection OK'); } catch (e) { toast(e.message, 'err'); }
     } }, 'Test connectivity'));
   const oauthBox = h('fieldset', { class: 'picker' }, h('legend', {}, 'OAuth'), oauth.nodes);
-  const show = () => { ldapBox.hidden = method.value !== '2'; oauthBox.hidden = method.value !== '3'; };
+  const show = () => {
+    ldapBox.hidden = method.value !== '2';
+    ldapBox.disabled = ldapBox.hidden;
+    oauthBox.hidden = method.value !== '3';
+    oauthBox.disabled = oauthBox.hidden;
+  };
   method.onchange = show;
   show();
   el.append(h('h1', {}, 'Authentication'), h('form', { class: 'card form-grid', onsubmit: async (e) => {
@@ -804,7 +889,13 @@ async function settingsAuth(el) {
     const body = { AuthenticationMethod: Number(method.value), InternalAuthSettings: { RequiredPasswordLength: Number(len.value) } };
     if (method.value === '2') body.LDAPSettings = ldap.read();
     if (method.value === '3') body.OAuthSettings = oauth.read();
-    try { await put('/api/settings', body); toast('Authentication settings saved'); go(`#/settings/auth?r=${Date.now()}`); } catch (err) { toast(err.message, 'err'); }
+    try {
+      await put('/api/settings', body);
+      ctx.passwordLen = Number(len.value);
+      toast('Authentication settings saved');
+      el.replaceChildren();
+      await settingsAuth(el, { ctx });
+    } catch (err) { toast(err.message, 'err'); }
   } }, field('Authentication method', method, 'The initial administrator can always log in with the internal password.'), field('Minimum password length', len),
   ldapBox, oauthBox,
   h('div', { class: 'actions' }, h('button', { type: 'submit', class: 'btn btn-primary' }, 'Save settings'))));
@@ -817,7 +908,8 @@ function settingsBackup(el) {
       try {
         const res = await api('POST', '/api/backup', { Password: '' }, { raw: true });
         const a = h('a', { href: URL.createObjectURL(await res.blob()), download: `rdockr-backup-${new Date().toISOString().slice(0, 10)}.tar.gz` });
-        a.click(); URL.revokeObjectURL(a.href);
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
       } catch (e) { toast(e.message, 'err'); }
     } }, icon('pull'), 'Download backup'),
     h('p', { class: 'muted' }, 'Restore is only possible on a fresh instance, before the first administrator exists: POST the archive to /api/restore with the setup token, then restart rdockr.')));
