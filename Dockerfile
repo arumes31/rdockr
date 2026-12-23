@@ -19,7 +19,7 @@ LABEL org.opencontainers.image.source="https://github.com/arumes31/rdockr" \
 COPY --from=docker:29.10.2-cli@sha256:7033d6e9290fd5ef08d3844decb87257ec87670a62865d5be57f8fa10bbb3a08 /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker:29.10.2-cli@sha256:7033d6e9290fd5ef08d3844decb87257ec87670a62865d5be57f8fa10bbb3a08 /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
 # kubectl for the Kubernetes describe, manifest dry run and node drain routes.
-COPY --from=registry.k8s.io/kubectl:v1.35.9@sha256:436cbaa8a019152063d638f412cf9d73ec29e56061529d28cbc231c6ab1b37a4 /bin/kubectl /usr/local/bin/kubectl
+COPY --from=registry.k8s.io/kubectl:v1.35.12@sha256:6c5c828dd5bfeb75788e968820ce2048b625729e1f806ef8c6c24f711f562734 /bin/kubectl /usr/local/bin/kubectl
 # git for GitOps stacks; ca-certificates for https remotes and templates; curl for HEALTHCHECK.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates curl \
