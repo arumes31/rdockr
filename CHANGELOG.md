@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- New logo: a Tarasque, the lion-faced, spike-shelled beast of legend, on the login page, in the
+  sidebar, as the browser icon and in the README.
+
 ### Fixed
 
 - A slow but working engine is no longer shown as down: the status snapshot waits up to three

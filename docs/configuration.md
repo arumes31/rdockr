@@ -9,7 +9,7 @@ All settings are environment variables. Most deployments need none of them.
 | `RDOCKR_PUBLIC` | `/public` in the image | Directory of the web UI files. |
 | `RDOCKR_TEMPLATES_URL` | built-in list | URL of an app templates JSON file. The `TemplatesURL` setting wins over it. |
 | `RDOCKR_KUBECONFIG` | unset | Kubeconfig for the local Kubernetes environment. Without it rdockr uses the in-cluster service account. |
-| `RDOCKR_KUBE_AGENT_CA_FILE` | unset | Required PEM trust bundle for direct remote Kubernetes agents. Does not affect in-cluster or Edge environments. |
+| `RDOCKR_KUBE_AGENT_CA_FILE` | unset | PEM trust bundle that direct remote Kubernetes agents must chain to. When set, it replaces fingerprint pinning and `TLSSkipVerify`. Does not affect in-cluster or Edge environments. |
 | `RDOCKR_KUBECTL` | `kubectl` | kubectl binary. The image bundles one. |
 | `KUBECTL_SHELL_IMAGE` | built-in default | Image of the browser kubectl shell pod. The `KubectlShellImage` setting wins over it. |
 

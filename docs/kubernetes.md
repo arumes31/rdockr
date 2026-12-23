@@ -10,17 +10,22 @@ mounted into the container.
 
 ## Direct remote agents
 
-Before using or upgrading a deployment with direct Kubernetes agents, obtain their TLS issuers
-(or trusted self-signed server certificates) through your normal administrator channel. Mount
-their PEM bundle read-only into the rdockr server and set `RDOCKR_KUBE_AGENT_CA_FILE` to that path.
-The endpoint hostname or IP must be a subject alternative name on the server certificate. Do
-not copy a certificate from an unverified network response or disable certificate checks.
+By default rdockr pins the agent's TLS certificate when you add the environment and refuses any
+other certificate later. The first connection is trusted, so add agents over a network you trust.
 
-Without a usable bundle, direct agent discovery and requests fail closed. Existing endpoints need
-no recreation after provisioning trust: the server reads the bundle for each new direct
-connection. During an authorized certificate rotation, replace the bundle atomically and retain
-old issuer certificates only as long as needed for migration. Local Kubernetes and separately
-authenticated Edge tunnels do not use this bundle.
+To verify agents from the first connection on, mount a PEM bundle with their TLS issuers (or trusted
+self-signed server certificates) read-only into the rdockr server and set `RDOCKR_KUBE_AGENT_CA_FILE`
+to that path. The bundle then applies to **every** direct agent, in place of the pinned certificate
+and `TLSSkipVerify`, and the host name or IP in the environment URL must be a subject alternative
+name on the agent's certificate. An unreadable or empty bundle blocks all direct agents. rdockr reads
+it for each new connection, so you can rotate it without a restart. Get the certificates through a
+trusted channel, not from an unverified network response.
+
+A self-signed server certificate must not be marked as a CA, which `openssl req -x509` does by default;
+create it with `-addext basicConstraints=critical,CA:FALSE`, or issue it from a CA and put that CA in
+the bundle.
+
+Local Kubernetes environments and Edge tunnels do not use this bundle.
 
 ## kubectl shell
 

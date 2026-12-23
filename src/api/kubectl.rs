@@ -63,6 +63,72 @@ async fn serve_target(t: kube::Target) -> std::io::Result<(String, tokio::task::
     Ok((server, task))
 }
 
+/// Runs `kubectl args` as the caller (`t`), feeding `stdin`, reusing `server` and `kubeconfig`.
+async fn run_kubectl_with(
+    server: &str,
+    path: &std::path::Path,
+    args: &[String],
+    stdin: Option<&str>,
+    timeout: Duration,
+) -> Result<Output, String> {
+    let _ = server;
+    use tokio::io::AsyncWriteExt;
+    let bin = std::env::var("RDOCKR_KUBECTL").unwrap_or_else(|_| "kubectl".into());
+    let mut child = tokio::process::Command::new(bin)
+        .arg("--kubeconfig")
+        .arg(path)
+        .args(args)
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("unable to run kubectl: {e}"))?;
+    let mut pipe = child.stdin.take();
+    let input = stdin.map(str::to_string);
+    let out = tokio::time::timeout(timeout, async {
+        if let (Some(mut p), Some(data)) = (pipe.take(), input) {
+            if let Err(e) = p.write_all(data.as_bytes()).await
+                && e.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(e);
+            }
+            drop(p);
+        }
+        child.wait_with_output().await
+    })
+    .await
+    .map_err(|_| "context deadline exceeded".to_string())?
+    .map_err(|e| e.to_string())?;
+    Ok(Output {
+        ok: out.status.success(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+    })
+}
+
+fn write_temp_kubeconfig(server: &str) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("rdockr-kubectl-{}", uuid::Uuid::new_v4()));
+    let path = dir.join("config");
+    std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    let mut f = std::fs::OpenOptions::new();
+    f.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut f, 0o600);
+    f.open(&path)
+        .and_then(|mut file| file.write_all(kubeconfig(server).as_bytes()))
+        .map_err(|e| {
+            let _ = std::fs::remove_dir_all(&dir);
+            e.to_string()
+        })?;
+    Ok((dir, path))
+}
+
 /// Runs `kubectl args` as the caller (`t`), feeding `stdin`.
 async fn kubectl(
     t: kube::Target,
@@ -70,51 +136,10 @@ async fn kubectl(
     stdin: Option<&str>,
     timeout: Duration,
 ) -> Result<Output, String> {
-    use tokio::io::AsyncWriteExt;
     let (server, task) = serve_target(t).await.map_err(|e| e.to_string())?;
-    let dir = std::env::temp_dir().join(format!("rdockr-kubectl-{}", uuid::Uuid::new_v4()));
-    let path = dir.join("config");
-    let _cleanup = Cleanup(task, dir.clone());
-    let write = || -> std::io::Result<()> {
-        use std::io::Write;
-        std::fs::create_dir(&dir)?;
-        let mut f = std::fs::OpenOptions::new();
-        f.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut f, 0o600);
-        f.open(&path)?.write_all(kubeconfig(&server).as_bytes())
-    };
-    let run = async {
-        write().map_err(|e| e.to_string())?;
-        let bin = std::env::var("RDOCKR_KUBECTL").unwrap_or_else(|_| "kubectl".into());
-        let mut child = tokio::process::Command::new(bin)
-            .arg("--kubeconfig")
-            .arg(&path)
-            .args(args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("unable to run kubectl: {e}"))?;
-        let mut pipe = child.stdin.take().ok_or("kubectl stdin")?;
-        if let Some(input) = stdin {
-            pipe.write_all(input.as_bytes())
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        drop(pipe);
-        let out = tokio::time::timeout(timeout, child.wait_with_output())
-            .await
-            .map_err(|_| "context deadline exceeded".to_string())?
-            .map_err(|e| e.to_string())?;
-        Ok(Output {
-            ok: out.status.success(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        })
-    };
-    run.await
+    let (dir, path) = write_temp_kubeconfig(&server).inspect_err(|_| task.abort())?;
+    let _cleanup = Cleanup(task, dir);
+    run_kubectl_with(&server, &path, args, stdin, timeout).await
 }
 
 /// Stops the credentialed proxy and removes the kubeconfig, also when the request is dropped.
@@ -267,15 +292,49 @@ async fn dry_run(
     if p.manifests.iter().all(|m| m.trim().is_empty()) {
         return Err(bad("at least one manifest is required"));
     }
+    let docs: Vec<String> = p
+        .manifests
+        .iter()
+        .flat_map(|m| split_documents(m))
+        .collect();
+    if docs.len() > 100 {
+        return Err(bad("at most 100 manifest documents are allowed"));
+    }
     let cl = super::kube_access::cluster_for(&s, &c, id).await?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let op = "manifest dry run failed";
+    let (server, task) = serve_target(cl.caller.clone()).await.map_err(|e| {
+        err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("{op}, failed to create kubernetes client. Error: "),
+            &e.to_string(),
+        )
+    })?;
+    let (dir, kc_path) = write_temp_kubeconfig(&server).map_err(|e| {
+        task.abort();
+        err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("{op}, failed to create kubernetes client. Error: "),
+            &e,
+        )
+    })?;
+    let _cleanup = Cleanup(task, dir);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut results: Vec<Value> = vec![];
-    let mut index = -1i64;
-    for doc in p.manifests.iter().flat_map(|m| split_documents(m)) {
-        index += 1;
+    for (i, doc) in docs.into_iter().enumerate() {
+        let index = i as i64;
         if only_comments(&doc) {
             continue;
+        }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return Err(err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("{op}, failed to dry-run the manifests. Error: "),
+                &format!(
+                    "dry-run interrupted after validating {} resources: context deadline exceeded",
+                    results.len()
+                ),
+            ));
         }
         let mut args: Vec<String> = [
             "apply",
@@ -294,8 +353,7 @@ async fn dry_run(
         if !p.namespace.is_empty() {
             args.extend(["--namespace".into(), p.namespace.clone()]);
         }
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let out = kubectl(cl.caller.clone(), &args, Some(&doc), left)
+        let out = run_kubectl_with(&server, &kc_path, &args, Some(&doc), left)
             .await
             .map_err(|e| {
                 err(
@@ -346,8 +404,8 @@ struct DrainPayload {
 
 /// The drain options as `kubectl drain` flags.
 fn drain_args(node: &str, p: &DrainPayload) -> Result<Vec<String>, String> {
-    if p.timeout.is_some_and(|t| t < 0) {
-        return Err("timeoutSeconds must be zero or a positive number of seconds".into());
+    if p.timeout.is_some_and(|t| !(0..=3600).contains(&t)) {
+        return Err("timeoutSeconds must be between 0 and 3600 seconds".into());
     }
     if p.grace.is_some_and(|g| g < -1) {
         return Err("gracePeriodSeconds must be -1 or a positive number of seconds".into());
@@ -424,9 +482,20 @@ async fn evict_agent(
     node: &str,
     p: &DrainPayload,
 ) {
+    let single_node = kube::get_json(t, "/api/v1/nodes")
+        .await
+        .ok()
+        .and_then(|v| v["items"].as_array().map(Vec::len))
+        .is_some_and(|n| n <= 1);
     for pod in pods {
         let name = pod["metadata"]["name"].as_str().unwrap_or("");
-        let path = format!("/api/v1/namespaces/{AGENT_NS}/pods/{name}");
+        if name.is_empty() {
+            continue;
+        }
+        let path = format!(
+            "/api/v1/namespaces/{AGENT_NS}/pods/{}",
+            super::kubernetes::encode(name)
+        );
         let grace = p.grace.filter(|g| *g >= 0);
         let options = grace.map_or(json!({}), |g| json!({"gracePeriodSeconds": g}));
         let r = if p.disable_eviction.unwrap_or(false) {
@@ -436,9 +505,19 @@ async fn evict_agent(
                 "metadata": {"name": name, "namespace": AGENT_NS}, "deleteOptions": options});
             kube::send(t, "POST", &format!("{path}/eviction"), Some(&ev), "rdockr").await
         };
-        if let Err(e) = r {
-            eprintln!("kubernetes: drain: evicting the agent pod {name}: {e}");
+        match r {
+            Ok((st, v)) if !st.is_success() => {
+                eprintln!(
+                    "kubernetes: drain: evicting agent pod {name}: {st}: {}",
+                    v["message"]
+                );
+            }
+            Err(e) => eprintln!("kubernetes: drain: evicting the agent pod {name}: {e}"),
+            Ok(_) => {}
         }
+    }
+    if single_node {
+        return;
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
     while tokio::time::Instant::now() < deadline {
@@ -483,12 +562,10 @@ async fn drain(
         }
     }
     let op = "node drain failed";
-    // The drain's own timeout plus room for kubectl to report it.
-    let limit = Duration::from_secs(p.timeout.unwrap_or(60).max(0) as u64 + 30);
     let limit = if p.timeout == Some(0) {
         Duration::from_secs(3600)
     } else {
-        limit
+        Duration::from_secs(p.timeout.unwrap_or(60).clamp(0, 3600) as u64 + 30)
     };
     let out = kubectl(cl.caller.clone(), &args, None, limit)
         .await
@@ -500,11 +577,20 @@ async fn drain(
             )
         })?;
     if !out.ok {
-        return Err(err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("{op}, failed to drain node. Error: "),
-            &format!("failed to drain node {name}: {}", out.stderr),
-        ));
+        let d = format!("failed to drain node {name}: {}", out.stderr);
+        let code = if forbidden(&out.stderr) {
+            StatusCode::FORBIDDEN
+        } else if out.stderr.contains("(NotFound)") {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        let msg = if code == StatusCode::FORBIDDEN {
+            format!("{op}, unauthorized access to the Kubernetes API. Error: ")
+        } else {
+            format!("{op}, failed to drain node. Error: ")
+        };
+        return Err(err(code, &msg, &d));
     }
     if let Some(l) = labels.filter(|_| !agents.is_empty()) {
         evict_agent(&cl.caller, &l, &agents, &name, &p).await;

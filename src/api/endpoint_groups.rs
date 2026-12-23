@@ -79,25 +79,60 @@ struct SizeQuery {
 
 async fn list(
     State(s): State<AppState>,
+    Extension(c): Extension<Claims>,
     Query(q): Query<SizeQuery>,
 ) -> ApiResult<Json<Vec<Value>>> {
-    let conn = s.db.lock().unwrap();
+    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
     ensure_default(&conn)?;
-    let envs = if q.size {
-        db::list(&conn, endpoints::BUCKET)?
-    } else {
-        vec![]
-    };
-    Ok(Json(
-        db::list(&conn, BUCKET)?
-            .into_iter()
-            .map(|g| with_counts(g, &envs))
-            .collect(),
-    ))
+    let all_envs = db::list(&conn, endpoints::BUCKET)?;
+    let mut visible_envs = vec![];
+    for e in all_envs {
+        if super::access::can_use_endpoint(&conn, &c, &e)? {
+            visible_envs.push(e);
+        }
+    }
+    let counts_envs = if q.size { &visible_envs[..] } else { &[] };
+    let mut out = vec![];
+    for mut g in db::list(&conn, BUCKET)? {
+        if !c.is_admin() {
+            let gid = g["Id"].as_i64().unwrap_or(0);
+            if !visible_envs.iter().any(|e| e["GroupId"] == gid) {
+                continue;
+            }
+            if let Some(o) = g.as_object_mut() {
+                o.remove("UserAccessPolicies");
+                o.remove("TeamAccessPolicies");
+            }
+        }
+        out.push(with_counts(g, counts_envs));
+    }
+    Ok(Json(out))
 }
 
-async fn get_one(State(s): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
-    load(&s.db.lock().unwrap(), id).map(|g| Json(with_counts(g, &[])))
+async fn get_one(
+    State(s): State<AppState>,
+    Extension(c): Extension<Claims>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = load(&conn, id)?;
+    if !c.is_admin() {
+        let mut allowed = false;
+        for e in db::list(&conn, endpoints::BUCKET)? {
+            if e["GroupId"] == id && super::access::can_use_endpoint(&conn, &c, &e)? {
+                allowed = true;
+                break;
+            }
+        }
+        if !allowed {
+            return Err(super::forbidden());
+        }
+        if let Some(o) = g.as_object_mut() {
+            o.remove("UserAccessPolicies");
+            o.remove("TeamAccessPolicies");
+        }
+    }
+    Ok(Json(with_counts(g, &[])))
 }
 
 /// Moves the listed environments into group `id`.
@@ -160,7 +195,13 @@ async fn update(
             g[k] = p[k].clone();
         }
     }
+    let policy_changed =
+        p.get("UserAccessPolicies").is_some() || p.get("TeamAccessPolicies").is_some();
     db::put(&conn, BUCKET, id, &g)?;
+    drop(conn);
+    if policy_changed {
+        super::kube_access::reconcile(&s, None, None);
+    }
     Ok(Json(g))
 }
 

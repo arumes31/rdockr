@@ -1,7 +1,7 @@
 //! Kubernetes environments: local (in-cluster) type 5, the raw API proxy at
 //! `/api/endpoints/{id}/kubernetes/*` and the summaries the cluster dashboard reads.
 use super::kube_access::{self, cluster_for};
-use super::{ApiResult, Claims, endpoints, err, internal, not_found};
+use super::{ApiResult, Claims, bad_request, endpoints, err, internal, not_found};
 use crate::{AppState, kube};
 use axum::{
     Extension, Json, Router,
@@ -87,7 +87,11 @@ pub async fn cluster_of(s: &AppState, id: i64) -> ApiResult<kube::Target> {
         Some(LOCAL_KUBE) => {
             kube::local(if url.is_empty() { IN_CLUSTER_URL } else { url }).map_err(internal)
         }
-        Some(AGENT_KUBE) => Ok(kube::agent(url)),
+        Some(AGENT_KUBE) => Ok(kube::agent(
+            url,
+            e["AgentFingerprint"].as_str().map(String::from),
+            e["TLSConfig"]["TLSSkipVerify"] == true,
+        )),
         Some(super::edge::EDGE_KUBE) => {
             let addr = crate::tunnel::addr(s, &e).await.map_err(|d| {
                 err(
@@ -99,6 +103,8 @@ pub async fn cluster_of(s: &AppState, id: i64) -> ApiResult<kube::Target> {
             Ok(kube::Target::Agent {
                 base: format!("http://{addr}"),
                 user_token: None,
+                fingerprint: None,
+                insecure: true,
             })
         }
         _ => Err(err(
@@ -109,18 +115,77 @@ pub async fn cluster_of(s: &AppState, id: i64) -> ApiResult<kube::Target> {
     }
 }
 
-/// Pings the direct agent through verified TLS and reads its Kubernetes identity.
-pub async fn agent_ping(url: &str) -> ApiResult<(String, String)> {
+/// Pings `https://{url}/ping` capturing the agent's leaf TLS certificate SHA-256 fingerprint
+/// (TOFU) and returns `(host, version, fingerprint)`. Only Kubernetes agents (platform 2) are
+/// supported; a Docker agent answers 501.
+pub async fn agent_ping(url: &str) -> ApiResult<(String, String, String)> {
+    use hyper_util::rt::TokioIo;
+    use sha2::{Digest, Sha256};
     let host = url
         .trim_start_matches("tcp://")
-        .trim_start_matches("https://");
-    let (status, headers) = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        kube::agent_status(&kube::agent(host)),
-    )
+        .trim_start_matches("https://")
+        .trim_end_matches('/');
+    let uri: hyper::Uri = format!("https://{host}").parse().map_err(|e| {
+        err(
+            StatusCode::BAD_REQUEST,
+            "Unable to get environment type",
+            &format!("{e}"),
+        )
+    })?;
+    let h = uri
+        .host()
+        .ok_or_else(|| bad_request("Invalid agent URL"))?
+        .to_string();
+    let bare = h.trim_matches(['[', ']']).to_string();
+    let port = uri.port_u16().unwrap_or(443);
+    let authority = format!("{h}:{port}");
+    let fail = |e: String| {
+        err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Unable to get environment type",
+            &e,
+        )
+    };
+    let (status, headers, fp) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let tcp = tokio::net::TcpStream::connect((bare.as_str(), port))
+            .await
+            .map_err(|e| fail(e.to_string()))?;
+        // With an operator CA the probe is verified too; otherwise the leaf is pinned on first use.
+        let creds = kube::agent_ca(kube::agent_ca_file())
+            .map_err(|e| fail(e.to_string()))?
+            .unwrap_or(kube::Creds {
+                insecure: true,
+                ..Default::default()
+            });
+        let conn = kube::tls_connector(&creds).map_err(|e| fail(e.to_string()))?;
+        let sni = rustls::pki_types::ServerName::try_from(bare).map_err(|e| fail(e.to_string()))?;
+        let tls = conn
+            .connect(sni, tcp)
+            .await
+            .map_err(|e| fail(e.to_string()))?;
+        let fp = tls
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|cs| cs.first())
+            .map(|c| crate::agentsign::hex(&Sha256::digest(c.as_ref())))
+            .unwrap_or_default();
+        let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .map_err(|e| fail(e.to_string()))?;
+        tokio::spawn(driver);
+        let req = Request::get("/ping")
+            .header("host", authority)
+            .body(Body::empty())
+            .map_err(|e| fail(e.to_string()))?;
+        let res = sender
+            .send_request(req)
+            .await
+            .map_err(|e| fail(e.to_string()))?;
+        Ok::<_, super::ApiError>((res.status(), res.headers().clone(), fp))
+    })
     .await
-    .map_err(|_| bad_agent_probe("TLS discovery timed out"))?
-    .map_err(|e| bad_agent_probe(&e.to_string()))?;
+    .map_err(|_| fail("timed out contacting agent".into()))??;
     let header = |k: &str| {
         headers
             .get(k)
@@ -144,15 +209,20 @@ pub async fn agent_ping(url: &str) -> ApiResult<(String, String)> {
             "Only Kubernetes agents are supported",
         ));
     }
-    Ok((host.to_string(), version))
+    Ok((host.to_string(), version, fp))
 }
 
-fn bad_agent_probe(detail: &str) -> super::ApiError {
-    err(
-        StatusCode::BAD_GATEWAY,
-        "Unable to verify Kubernetes agent",
-        detail,
-    )
+/// Rejects traversal (`..`, `%2e%2e`) or backslashes in a raw Kubernetes proxy path.
+fn validate_kube_proxy_path(raw_path: &str, decoded_path: &str) -> ApiResult<()> {
+    let lower = raw_path.to_ascii_lowercase();
+    if lower.contains("%2e%2e")
+        || lower.contains("%5c")
+        || decoded_path.contains('\\')
+        || decoded_path.split('/').any(|seg| seg == ".." || seg == ".")
+    {
+        return Err(bad_request("Invalid Kubernetes API path"));
+    }
+    Ok(())
 }
 
 async fn proxy(
@@ -161,6 +231,7 @@ async fn proxy(
     Path((id, path)): Path<(i64, String)>,
     req: Request<Body>,
 ) -> ApiResult<Response> {
+    validate_kube_proxy_path(req.uri().path(), &path)?;
     // Non-admins act as their own service account, so Kubernetes RBAC decides.
     let cl = cluster_for(&s, &c, id).await?;
     let query = req
@@ -168,16 +239,32 @@ async fn proxy(
         .query()
         .map(|q| format!("?{q}"))
         .unwrap_or_default();
-    let p = path.trim_end_matches('/');
-    let cms = format!("v1/namespaces/{}/configmaps", kube_access::RDOCKR_NS);
-    // The frontend PUTs rdockr-config, or POSTs it to the collection when it is missing.
-    let config_write = matches!(req.method().as_str(), "PUT" | "POST")
-        && (p.ends_with(&format!("{cms}/{}", kube_access::CONFIG_MAP)) || p.ends_with(&cms));
+    let norm_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let norm = norm_segs.join("/");
+    let config_ns = kube_access::RDOCKR_NS;
+    let config_cm = kube_access::CONFIG_MAP;
+    // Match exact normalized path for rdockr-config writes (PUT/POST/PATCH/DELETE).
+    let config_write = (matches!(req.method().as_str(), "PUT" | "PATCH" | "DELETE")
+        && norm_segs.as_slice()
+            == [
+                "api",
+                "v1",
+                "namespaces",
+                config_ns,
+                "configmaps",
+                config_cm,
+            ])
+        || (req.method() == "POST"
+            && norm_segs.as_slice() == ["api", "v1", "namespaces", config_ns, "configmaps"]);
     let deleted_ns = (req.method() == "DELETE")
-        .then(|| p.strip_prefix("api/v1/namespaces/"))
-        .flatten()
-        .filter(|n| !n.contains('/'))
-        .map(String::from);
+        .then(|| {
+            if let ["api", "v1", "namespaces", n] = norm_segs.as_slice() {
+                Some((*n).to_string())
+            } else {
+                None
+            }
+        })
+        .flatten();
     let mut req = req;
     let mut deleted_ns = deleted_ns;
     if deleted_ns.is_some() {
@@ -195,7 +282,7 @@ async fn proxy(
         }
         req = Request::from_parts(parts, Body::from(body));
     }
-    let res = kube::forward(&cl.caller, &format!("/{path}{query}"), req).await;
+    let res = kube::forward(&cl.caller, &format!("/{norm}{query}"), req).await;
     if res.status().is_success() {
         // Keep rdockr's records in step with config and namespace changes.
         let r = match (&deleted_ns, config_write) {
@@ -275,6 +362,49 @@ struct NamespaceQuery {
     events: bool,
 }
 
+/// Validates a single Kubernetes path segment (rejects empty, `.`, `..`, slashes, `?`, `#`,
+/// and control characters).
+pub fn valid_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && !s
+            .bytes()
+            .any(|b| matches!(b, b'/' | b'\\' | b'?' | b'#') || b.is_ascii_control())
+}
+
+/// Validates and percent-encodes a single Kubernetes path segment.
+pub fn encode_seg(s: &str) -> ApiResult<String> {
+    if !valid_segment(s) {
+        return Err(bad_request("Invalid Kubernetes resource name or namespace"));
+    }
+    Ok(encode(s))
+}
+
+/// Unified Kubernetes API error status mapper.
+pub fn kube_err(st: StatusCode, v: &Value, fallback: &str) -> super::ApiError {
+    let d = v["message"].as_str().unwrap_or("").to_string();
+    let code = match st.as_u16() {
+        400 | 422 => StatusCode::BAD_REQUEST,
+        401 | 403 => StatusCode::FORBIDDEN,
+        404 => StatusCode::NOT_FOUND,
+        409 => StatusCode::CONFLICT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    err(code, fallback, &d)
+}
+
+pub fn encode(v: &str) -> String {
+    v.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 /// Adds the Warning events per namespace and the `rdockr-rq-{name}` quota.
 async fn enrich(
     s: &AppState,
@@ -283,8 +413,33 @@ async fn enrich(
     infos: &mut [Value],
     q: &NamespaceQuery,
 ) -> ApiResult<()> {
+    let quota_path = if infos.len() == 1 {
+        let ns = infos[0]["Name"].as_str().unwrap_or("");
+        if valid_segment(ns) {
+            format!("/api/v1/namespaces/{}/resourcequotas", encode(ns))
+        } else {
+            "/api/v1/resourcequotas".to_string()
+        }
+    } else {
+        "/api/v1/resourcequotas".to_string()
+    };
+    let (events, quotas) = tokio::try_join!(
+        async {
+            if q.events {
+                list(s, c, id, "/api/v1/events").await
+            } else {
+                Ok(vec![])
+            }
+        },
+        async {
+            if q.quota {
+                list(s, c, id, &quota_path).await
+            } else {
+                Ok(vec![])
+            }
+        }
+    )?;
     if q.events {
-        let events = list(s, c, id, "/api/v1/events").await?;
         for i in infos.iter_mut() {
             let n = events
                 .iter()
@@ -294,7 +449,6 @@ async fn enrich(
         }
     }
     if q.quota {
-        let quotas = list(s, c, id, "/api/v1/resourcequotas").await?;
         for i in infos.iter_mut() {
             let name = format!("rdockr-rq-{}", i["Name"].as_str().unwrap_or(""));
             if let Some(rq) = quotas.iter().find(|r| {
@@ -325,6 +479,7 @@ async fn namespace_one(
     Path((id, ns)): Path<(i64, String)>,
     axum::extract::Query(q): axum::extract::Query<NamespaceQuery>,
 ) -> ApiResult<Json<Value>> {
+    let enc = encode_seg(&ns)?;
     let cl = cluster_for(&s, &c, id).await?;
     if cl.namespaces.as_ref().is_some_and(|n| !n.contains(&ns)) {
         return Err(err(
@@ -333,15 +488,18 @@ async fn namespace_one(
             "unauthorized",
         ));
     }
-    let v = kube::get_json(&cl.admin, &format!("/api/v1/namespaces/{}", encode(&ns)))
-        .await
-        .map_err(|e| {
-            err(
-                StatusCode::NOT_FOUND,
-                "Unable to find the namespace",
-                &e.to_string(),
-            )
-        })?;
+    let (st, v) = kube::send(
+        &cl.admin,
+        "GET",
+        &format!("/api/v1/namespaces/{enc}"),
+        None,
+        "rdockr",
+    )
+    .await
+    .map_err(internal)?;
+    if !st.is_success() {
+        return Err(kube_err(st, &v, "Unable to find the namespace"));
+    }
     let mut infos = namespace_infos(&[v]);
     let q = NamespaceQuery { events: false, ..q };
     enrich(&s, &c, id, &mut infos, &q).await?;
@@ -459,49 +617,27 @@ pub fn split_command(cmd: &str) -> Vec<String> {
     args
 }
 
-pub fn encode(v: &str) -> String {
-    v.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
-}
-
-/// The caller of a websocket route: the cookie, header or `token` query parameter.
-pub fn ws_claims(
-    s: &AppState,
-    headers: &mut axum::http::HeaderMap,
-    token: Option<&str>,
-) -> ApiResult<Claims> {
-    if let Some(t) = token {
-        let v = format!("Bearer {t}")
-            .parse()
-            .map_err(|_| super::bad_request("Invalid token"))?;
-        headers.insert(axum::http::header::AUTHORIZATION, v);
-    }
-    super::auth::decode(s, headers).ok_or_else(|| {
-        err(
-            StatusCode::UNAUTHORIZED,
-            "Unauthorized",
-            "A valid authorisation token is missing",
-        )
-    })
-}
-
 /// `/api/websocket/pod`: the pod console. Local clusters get a `v4.channel.k8s.io` exec stream;
 /// agents get the browser's websocket relayed to their own `/websocket/pod`.
 async fn pod_exec(
     State(s): State<AppState>,
-    mut headers: axum::http::HeaderMap,
+    headers: axum::http::HeaderMap,
     axum::extract::Query(p): axum::extract::Query<PodExec>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> ApiResult<Response> {
-    let c = ws_claims(&s, &mut headers, p.token.as_deref())?;
+    let c = super::auth::ws_claims(&s, &headers, p.token.as_deref())?;
     let t = cluster_for(&s, &c, p.endpoint_id).await?.caller;
+    let ns = encode_seg(&p.namespace)?;
+    let pod = encode_seg(&p.pod_name)?;
     let ws = ws.map_err(|e| super::bad_request(&e.body_text()))?;
+    let stop = kube_access::register_shell(p.endpoint_id, c.id).ok_or_else(|| {
+        err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many open shells",
+            &format!("at most {} shells per user", kube_access::MAX_SHELLS),
+        )
+    })?;
+    super::activity::record(&s, &c.username, "pod exec", "/api/websocket/pod", 101);
     let path = match &t {
         kube::Target::Local { .. } => {
             let mut q = format!(
@@ -511,33 +647,26 @@ async fn pod_exec(
             for a in split_command(&p.command) {
                 q += &format!("&command={}", encode(&a));
             }
-            format!(
-                "/api/v1/namespaces/{}/pods/{}/exec?{q}",
-                encode(&p.namespace),
-                encode(&p.pod_name)
-            )
+            format!("/api/v1/namespaces/{ns}/pods/{pod}/exec?{q}")
         }
         kube::Target::Agent { .. } => {
             // Rebuilt without `token`, so the caller's JWT never reaches the agent.
             format!(
-                "/websocket/pod?endpointId={}&namespace={}&podName={}&containerName={}&command={}",
+                "/websocket/pod?endpointId={}&namespace={ns}&podName={pod}&containerName={}&command={}",
                 p.endpoint_id,
-                encode(&p.namespace),
-                encode(&p.pod_name),
                 encode(&p.container_name),
                 encode(&p.command)
             )
         }
     };
     Ok(ws.on_upgrade(move |w| async move {
-        if let Err(e) = relay(w, t, path, "admin").await {
-            log_err(&e);
+        tokio::select! {
+            _ = stop.notified() => {}
+            r = relay(w, t, path, "admin") => if let Err(e) = r {
+                eprintln!("pod console: {e}");
+            }
         }
     }))
-}
-
-fn log_err(e: &kube::BoxError) {
-    eprintln!("pod console: {e}");
 }
 
 pub async fn relay(
@@ -570,8 +699,15 @@ pub async fn relay(
         }
     };
     let mut pending: Vec<u8> = Vec::new();
+    let mut ping = tokio::time::interval(std::time::Duration::from_secs(30));
+    ping.tick().await;
     loop {
         tokio::select! {
+            _ = ping.tick() => {
+                if browser.send(Message::Ping(Default::default())).await.is_err() {
+                    break;
+                }
+            }
             m = upstream.next() => match m {
                 Some(Ok(TM::Binary(b))) if local => {
                     // Channel byte: 1 stdout, 2 stderr, 3 exec status (end).
@@ -671,17 +807,30 @@ async fn workloads(
     ns: &str,
     node: &str,
 ) -> ApiResult<Workloads> {
-    let mut pods = ns_path("/api/v1", ns, "pods");
+    let mut pods_p = ns_path("/api/v1", ns, "pods");
     if !node.is_empty() {
-        pods += &format!("?fieldSelector=spec.nodeName%3D{}", encode(node));
+        pods_p += &format!("?fieldSelector=spec.nodeName%3D{}", encode(node));
     }
+    let rs_p = ns_path("/apis/apps/v1", ns, "replicasets");
+    let dep_p = ns_path("/apis/apps/v1", ns, "deployments");
+    let ss_p = ns_path("/apis/apps/v1", ns, "statefulsets");
+    let ds_p = ns_path("/apis/apps/v1", ns, "daemonsets");
+    let svc_p = ns_path("/api/v1", ns, "services");
+    let (pods, replica_sets, deployments, stateful_sets, daemon_sets, services) = tokio::try_join!(
+        list(s, c, id, &pods_p),
+        list(s, c, id, &rs_p),
+        list(s, c, id, &dep_p),
+        list(s, c, id, &ss_p),
+        list(s, c, id, &ds_p),
+        list(s, c, id, &svc_p),
+    )?;
     Ok(Workloads {
-        pods: list(s, c, id, &pods).await?,
-        replica_sets: list(s, c, id, &ns_path("/apis/apps/v1", ns, "replicasets")).await?,
-        deployments: list(s, c, id, &ns_path("/apis/apps/v1", ns, "deployments")).await?,
-        stateful_sets: list(s, c, id, &ns_path("/apis/apps/v1", ns, "statefulsets")).await?,
-        daemon_sets: list(s, c, id, &ns_path("/apis/apps/v1", ns, "daemonsets")).await?,
-        services: list(s, c, id, &ns_path("/api/v1", ns, "services")).await?,
+        pods,
+        replica_sets,
+        deployments,
+        stateful_sets,
+        daemon_sets,
+        services,
     })
 }
 
@@ -696,7 +845,10 @@ fn owner_of(pod: &Value, rs: &[Value]) -> (String, String) {
         ),
     };
     if kind == "ReplicaSet"
-        && let Some(r) = rs.iter().find(|r| r["metadata"]["name"] == name.as_str())
+        && let Some(r) = rs.iter().find(|r| {
+            r["metadata"]["name"] == name.as_str()
+                && r["metadata"]["namespace"] == pod["metadata"]["namespace"]
+        })
     {
         let ro = &r["metadata"]["ownerReferences"][0];
         if ro["kind"] == "Deployment" {
@@ -727,7 +879,11 @@ fn application_of(kind: &str, o: &Value) -> Value {
             &o["spec"],
         ),
         _ => (
-            o["spec"]["replicas"].clone(),
+            if o["spec"]["replicas"].is_null() {
+                json!(1)
+            } else {
+                o["spec"]["replicas"].clone()
+            },
             o["status"]["readyReplicas"].clone(),
             json!("Replicated"),
             &o["spec"]["template"]["spec"],
@@ -850,28 +1006,40 @@ fn applications(w: &Workloads, with_unhealthy: bool) -> Vec<(Value, Vec<Value>)>
     out
 }
 
-/// A Kubernetes resource quantity ("250m", "1Gi", "2") as a number of base units.
+/// A Kubernetes resource quantity ("250m", "500n", "1Gi", "1e3") as a number of base units.
 pub fn quantity(v: &Value) -> f64 {
     let s = match v {
-        Value::String(s) => s.as_str(),
+        Value::String(s) => s.trim(),
         Value::Number(n) => return n.as_f64().unwrap_or(0.0),
         _ => return 0.0,
     };
-    let split = s.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(s.len());
-    let (num, unit) = s.split_at(split);
-    let mult = match unit {
-        "m" => 1e-3,
-        "k" | "K" => 1e3,
-        "M" => 1e6,
-        "G" => 1e9,
-        "T" => 1e12,
-        "Ki" => 1024.0,
-        "Mi" => 1024f64.powi(2),
-        "Gi" => 1024f64.powi(3),
-        "Ti" => 1024f64.powi(4),
-        _ => 1.0,
-    };
-    num.parse::<f64>().unwrap_or(0.0) * mult
+    const SUFFIXES: &[(&str, f64)] = &[
+        ("Ki", 1024.0),
+        ("Mi", 1024.0 * 1024.0),
+        ("Gi", 1024.0 * 1024.0 * 1024.0),
+        ("Ti", 1024.0 * 1024.0 * 1024.0 * 1024.0),
+        ("Pi", 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0),
+        ("Ei", 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0),
+        ("n", 1e-9),
+        ("u", 1e-6),
+        ("m", 1e-3),
+        ("k", 1e3),
+        ("K", 1e3),
+        ("M", 1e6),
+        ("G", 1e9),
+        ("T", 1e12),
+        ("P", 1e15),
+        ("E", 1e18),
+    ];
+    for (suf, mult) in SUFFIXES {
+        if let Some(num) = s.strip_suffix(suf)
+            && !num.is_empty()
+            && let Ok(val) = num.parse::<f64>()
+        {
+            return val * mult;
+        }
+    }
+    s.parse::<f64>().unwrap_or(0.0)
 }
 
 async fn get_applications(
@@ -1428,27 +1596,33 @@ async fn get_metrics(
             return Ok(Json(sum));
         }
         ["nodes"] => "/apis/metrics.k8s.io/v1beta1/nodes".to_string(),
-        ["nodes", n] => format!("/apis/metrics.k8s.io/v1beta1/nodes/{}", encode(n)),
+        ["nodes", n] => format!("/apis/metrics.k8s.io/v1beta1/nodes/{}", encode_seg(n)?),
         ["pods", "namespace", ns] => format!(
             "/apis/metrics.k8s.io/v1beta1/namespaces/{}/pods",
-            encode(ns)
+            encode_seg(ns)?
         ),
         ["pods", "namespace", ns, n] => format!(
             "/apis/metrics.k8s.io/v1beta1/namespaces/{}/pods/{}",
-            encode(ns),
-            encode(n)
+            encode_seg(ns)?,
+            encode_seg(n)?
         ),
         _ => return Err(not_found("Unknown metrics resource")),
     };
     // Non-admins read metrics as themselves (rdockr-cr-user and `edit` allow it).
     let t = cluster_for(&s, &c, id).await?.caller;
-    kube::get_json(&t, &api).await.map(Json).map_err(|e| {
-        err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Unable to retrieve metrics",
-            &e.to_string(),
-        )
-    })
+    let (st, v) = kube::send(&t, "GET", &api, None, "rdockr")
+        .await
+        .map_err(|e| {
+            err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Unable to retrieve metrics",
+                &e.to_string(),
+            )
+        })?;
+    if !st.is_success() {
+        return Err(kube_err(st, &v, "Unable to retrieve metrics"));
+    }
+    Ok(Json(v))
 }
 
 /// Allocatable CPU (milli) and memory (MB) of all nodes, minus the
@@ -1528,7 +1702,7 @@ mod tests {
         let dep = json!({"metadata":{"name":"web","namespace":"default","uid":"d1","labels":{"io.rdockr.kubernetes.application.owner":"admin"}},
             "spec":{"replicas":2,"selector":{"matchLabels":{"app":"web"}},"template":{"spec":{"containers":[{"image":"nginx","resources":{"requests":{"cpu":"250m","memory":"64Mi"}}}]}}},
             "status":{"replicas":2,"readyReplicas":1}});
-        let rs = json!({"metadata":{"name":"web-1","ownerReferences":[{"kind":"Deployment","name":"web"}]}});
+        let rs = json!({"metadata":{"name":"web-1","namespace":"default","ownerReferences":[{"kind":"Deployment","name":"web"}]}});
         let pod = |n: &str, owner: Value| {
             json!({"metadata":{"name":n,"namespace":"default","uid":n,"labels":{"app":"web"},"ownerReferences":owner},
             "spec":{"containers":[{"image":"nginx","resources":{"requests":{"cpu":"250m","memory":"64Mi"}}}],"volumes":[{"persistentVolumeClaim":{"claimName":"data"}}]},"status":{"phase":"Running"}})
