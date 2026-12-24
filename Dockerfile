@@ -36,11 +36,12 @@ RUN apt-get update \
 COPY --from=build /src/target/release/rdockr /usr/local/bin/rdockr
 # Web UI (static ES modules, no build step).
 COPY ui /public
+COPY --chmod=0755 healthcheck.sh /usr/local/bin/rdockr-healthcheck
 ENV RDOCKR_DATA=/data RDOCKR_PUBLIC=/public HOME=/home/rdockr
 # Non-root: grant Docker socket access with group_add / --group-add <socket gid>.
 USER 10001:10001
 VOLUME /data
 EXPOSE 9000 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:9000/api/status || exit 1
+  CMD ["rdockr-healthcheck"]
 CMD ["rdockr"]
