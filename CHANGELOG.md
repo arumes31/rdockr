@@ -15,6 +15,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- The image healthcheck now follows the mode: `rdockr agent` containers check their listener and
+  the Docker socket instead of the server's `/api/status`, so agents no longer report unhealthy.
 - **Breaking:** Edge agents must send a per-environment credential, issued by an administrator with
   `POST /api/endpoints/{id}/edge/credential`. Agents without it can no longer check in, new Edge
   environments need an `https://` URL, and a device can be trusted only after it has checked in.

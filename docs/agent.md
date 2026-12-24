@@ -54,8 +54,6 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - rdockr-agent:/data
-    healthcheck:
-      disable: true
     restart: unless-stopped
 volumes:
   rdockr-agent:
