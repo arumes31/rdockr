@@ -1028,17 +1028,23 @@ mod tests {
                 ("GET", ["exec", id, "json"]) => match *id {
                     "ordinary" => Json(json!({
                         "ContainerID": "c1", "ProcessConfig": {"privileged": false}
-                    })).into_response(),
+                    }))
+                    .into_response(),
                     "restricted" => Json(json!({
                         "ContainerID": "c1", "ProcessConfig": {"privileged": true}
-                    })).into_response(),
+                    }))
+                    .into_response(),
                     "windows" => Json(json!({
                         "ContainerID": "c1", "ProcessConfig": {}
-                    })).into_response(),
+                    }))
+                    .into_response(),
                     "foreign" => Json(json!({
                         "ContainerID": "c2", "ProcessConfig": {"privileged": false}
-                    })).into_response(),
-                    "orphan" => Json(json!({"ProcessConfig": {"privileged": false}})).into_response(),
+                    }))
+                    .into_response(),
+                    "orphan" => {
+                        Json(json!({"ProcessConfig": {"privileged": false}})).into_response()
+                    }
                     _ => StatusCode::NOT_FOUND.into_response(),
                 },
                 ("POST", ["containers", "create"]) => (
@@ -1075,7 +1081,8 @@ mod tests {
         let sock = fake_engine().await;
         let bob = create_user(&app, &admin, "bob", 2).await;
         let bt = login_as(&app, "bob", test_pw()).await;
-        let mut endpoint = crate::api::endpoints::new_endpoint("fake", 1, &format!("unix://{sock}"));
+        let mut endpoint =
+            crate::api::endpoints::new_endpoint("fake", 1, &format!("unix://{sock}"));
         endpoint["UserAccessPolicies"] = json!({bob.to_string(): {"RoleId": 0}});
         let eid = crate::db::insert(
             &st.db.lock().unwrap(),
