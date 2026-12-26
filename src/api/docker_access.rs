@@ -253,6 +253,25 @@ impl Ctx<'_> {
             Err(denied())
         }
     }
+
+    /// Requires the same exec authorization for HTTP and websocket requests.
+    async fn require_exec(&self, id: &str) -> ApiResult<()> {
+        if !plain_ref(id) {
+            return Err(denied());
+        }
+        let info = self
+            .engine(Method::GET, &format!("/exec/{id}/json"), None)
+            .await
+            .ok_or_else(denied)?;
+        // Docker's Linux exec inspect includes this boolean; Windows omits it.
+        if info["ProcessConfig"]["privileged"] == true
+            && !allowed(self.endpoint, "allowPrivilegedModeForRegularUsers")
+        {
+            return Err(denied());
+        }
+        let cid = info["ContainerID"].as_str().ok_or_else(denied)?;
+        self.require(rc_type::CONTAINER, cid).await
+    }
 }
 
 /// Checks if a non-admin may access an exec/attach websocket target on `endpoint`.
@@ -273,20 +292,7 @@ pub async fn check_ws_access(
         endpoint,
     };
     if is_exec {
-        if !plain_ref(id) {
-            return Err(denied());
-        }
-        let info = ctx
-            .engine(Method::GET, &format!("/exec/{id}/json"), None)
-            .await
-            .ok_or_else(denied)?;
-        if info["ProcessConfig"]["privileged"] == true
-            && !allowed(endpoint, "allowPrivilegedModeForRegularUsers")
-        {
-            return Err(denied());
-        }
-        let cid = info["ContainerID"].as_str().ok_or_else(denied)?;
-        ctx.require(rc_type::CONTAINER, cid).await
+        ctx.require_exec(id).await
     } else {
         ctx.require(rc_type::CONTAINER, id).await
     }
@@ -388,15 +394,7 @@ pub async fn forward(
             Ok(super::docker::send(s, endpoint, &target, req).await)
         }
         Rule::Exec(id) => {
-            let container = if plain_ref(id) {
-                ctx.engine(Method::GET, &format!("/exec/{id}/json"), None)
-                    .await
-                    .and_then(|e| e["ContainerID"].as_str().map(str::to_string))
-            } else {
-                None
-            };
-            ctx.require(rc_type::CONTAINER, &container.ok_or_else(denied)?)
-                .await?;
+            ctx.require_exec(id).await?;
             Ok(super::docker::send(s, endpoint, &target, req).await)
         }
         Rule::NetworkConnect(id) => {
@@ -1026,6 +1024,29 @@ mod tests {
                 ("GET", ["containers", r, "json"]) if known(r) => {
                     Json(json!({"Id": r})).into_response()
                 }
+                // Synthetic inspection records only: this fake engine never executes a process.
+                ("GET", ["exec", id, "json"]) => match *id {
+                    "ordinary" => Json(json!({
+                        "ContainerID": "c1", "ProcessConfig": {"privileged": false}
+                    }))
+                    .into_response(),
+                    "restricted" => Json(json!({
+                        "ContainerID": "c1", "ProcessConfig": {"privileged": true}
+                    }))
+                    .into_response(),
+                    "windows" => Json(json!({
+                        "ContainerID": "c1", "ProcessConfig": {}
+                    }))
+                    .into_response(),
+                    "foreign" => Json(json!({
+                        "ContainerID": "c2", "ProcessConfig": {"privileged": false}
+                    }))
+                    .into_response(),
+                    "orphan" => {
+                        Json(json!({"ProcessConfig": {"privileged": false}})).into_response()
+                    }
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                },
                 ("POST", ["containers", "create"]) => (
                     StatusCode::CREATED,
                     Json(json!({"Id": "new1", "Warnings": []})),
@@ -1051,6 +1072,89 @@ mod tests {
         });
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         path.to_string_lossy().into_owned()
+    }
+
+    #[tokio::test]
+    async fn exec_permission_is_consistent_across_http_and_websocket() {
+        use crate::api::testutil::*;
+        let (app, admin, st) = app_with_admin_state(state(None)).await;
+        let sock = fake_engine().await;
+        let bob = create_user(&app, &admin, "bob", 2).await;
+        let bt = login_as(&app, "bob", test_pw()).await;
+        let mut endpoint =
+            crate::api::endpoints::new_endpoint("fake", 1, &format!("unix://{sock}"));
+        endpoint["UserAccessPolicies"] = json!({bob.to_string(): {"RoleId": 0}});
+        let eid = crate::db::insert(
+            &st.db.lock().unwrap(),
+            crate::api::endpoints::BUCKET,
+            &mut endpoint,
+        )
+        .unwrap();
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/resource_controls",
+                Some(&admin),
+                json!({"ResourceID":"c1","Type":1,"Users":[bob]}),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let d = |id: &str| format!("/api/endpoints/{eid}/docker/exec/{id}/json");
+
+        // Test the genuine HTTP router and the websocket authorization entry point,
+        // with only synthetic inspect records on the local fake engine.
+        for allow_privileged in [false, true] {
+            endpoint["SecuritySettings"]["allowPrivilegedModeForRegularUsers"] =
+                json!(allow_privileged);
+            crate::db::put(
+                &st.db.lock().unwrap(),
+                crate::api::endpoints::BUCKET,
+                eid,
+                &endpoint,
+            )
+            .unwrap();
+            for (id, permitted) in [
+                ("ordinary", true),
+                ("restricted", allow_privileged),
+                ("windows", true),
+                ("foreign", false),
+                ("orphan", false),
+                ("unknown", false),
+            ] {
+                let status = call(&app, "GET", &d(id), Some(&bt), json!({})).await.0;
+                assert_eq!(
+                    status,
+                    if permitted {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::FORBIDDEN
+                    },
+                    "{id}, allow_privileged={allow_privileged}"
+                );
+                assert_eq!(
+                    check_ws_access(&st, &claims(&bt), &endpoint, true, id)
+                        .await
+                        .is_ok(),
+                    permitted,
+                    "{id}, allow_privileged={allow_privileged}"
+                );
+            }
+            // Admins still have access irrespective of the regular-user setting.
+            assert_eq!(
+                call(&app, "GET", &d("restricted"), Some(&admin), json!({}))
+                    .await
+                    .0,
+                StatusCode::OK
+            );
+            assert!(
+                check_ws_access(&st, &claims(&admin), &endpoint, true, "restricted")
+                    .await
+                    .is_ok()
+            );
+        }
     }
 
     #[tokio::test]
