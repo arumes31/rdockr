@@ -11,7 +11,7 @@ COPY src src
 RUN touch src/main.rs && cargo build --release --locked
 
 # Stage 2: runtime with the tools rdockr shells out to.
-FROM debian:stable-slim@sha256:a64d9dbf633e2a2503afac76be521dc25d9b5765150b30d31a3914d4ae969cab
+FROM debian:stable-slim@sha256:09afc6087a444deec19abd798c3329eb75ced50e45e37455e4fe638ef4bc84db
 LABEL org.opencontainers.image.source="https://github.com/arumes31/rdockr" \
       org.opencontainers.image.description="Self-hosted web UI and API for Docker, Swarm and Kubernetes" \
       org.opencontainers.image.licenses="MIT"
